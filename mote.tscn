@@ -1,0 +1,6 @@
+[gd_scene format=3 uid="uid://b02pefur3kehi"]
+
+[ext_resource type="Script" uid="uid://qhnrg5tgersg" path="res://mote.gd" id="1_6gpfe"]
+
+[node name="Mote" type="Node2D" unique_id=2100212000]
+script = ExtResource("1_6gpfe")
