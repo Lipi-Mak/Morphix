@@ -1,6 +1,7 @@
 [gd_scene format=3 uid="uid://drh3h8rxwrrgy"]
 
 [ext_resource type="Script" uid="uid://7g1dive7dvi8" path="res://grid.gd" id="1_ig7tw"]
+[ext_resource type="PackedScene" uid="uid://b02pefur3kehi" path="res://mote.tscn" id="2_0xm2m"]
 
 [node name="Main" type="Node2D" unique_id=1661301741]
 
@@ -11,3 +12,6 @@ color = Color(0.0627451, 0.09411765, 0.15294118, 1)
 
 [node name="Grid" type="Node2D" parent="." unique_id=843101254]
 script = ExtResource("1_ig7tw")
+
+[node name="Mote" parent="." unique_id=2100212000 instance=ExtResource("2_0xm2m")]
+position = Vector2(264, 312)
