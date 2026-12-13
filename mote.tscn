@@ -2,5 +2,11 @@
 
 [ext_resource type="Script" uid="uid://qhnrg5tgersg" path="res://mote.gd" id="1_6gpfe"]
 
-[node name="Mote" type="Node2D" unique_id=2100212000]
+[sub_resource type="CircleShape2D" id="CircleShape2D_urh03"]
+radius = 14.0
+
+[node name="Mote" type="CharacterBody2D" unique_id=651451085]
 script = ExtResource("1_6gpfe")
+
+[node name="CollisionShape2D" type="CollisionShape2D" parent="." unique_id=701345374]
+shape = SubResource("CircleShape2D_urh03")

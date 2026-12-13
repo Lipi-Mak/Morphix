@@ -2,6 +2,7 @@
 
 [ext_resource type="Script" uid="uid://7g1dive7dvi8" path="res://grid.gd" id="1_ig7tw"]
 [ext_resource type="PackedScene" uid="uid://b02pefur3kehi" path="res://mote.tscn" id="2_0xm2m"]
+[ext_resource type="Script" path="res://world.gd" id="3_world"]
 
 [node name="Main" type="Node2D" unique_id=1661301741]
 
@@ -15,3 +16,7 @@ script = ExtResource("1_ig7tw")
 
 [node name="Mote" parent="." unique_id=2100212000 instance=ExtResource("2_0xm2m")]
 position = Vector2(264, 312)
+
+[node name="World" type="Node2D" parent="." unique_id=1700000001]
+script = ExtResource("3_world")
+blocked_cells = Array[Vector2i]([Vector2i(10, 6), Vector2i(11, 6), Vector2i(12, 6), Vector2i(13, 6), Vector2i(14, 6)])

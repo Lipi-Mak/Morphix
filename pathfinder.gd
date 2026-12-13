@@ -1,0 +1,92 @@
+extends RefCounted
+
+# Breadth-First Search (BFS) on the World grid.
+#
+# BFS explores outward from the start in rings: first all cells 1 step away,
+# then 2 steps, and so on. On a grid where every step costs the same, the first
+# time BFS reaches the goal it has found a SHORTEST path (fewest steps).
+#
+# Usage:
+#   var pathfinder = Pathfinder.new(world)
+#   var path = pathfinder.find_path(start_cell, goal_cell)
+#   if pathfinder.path_found: ...
+#
+# Result convention:
+#   - path_found == true  and path not empty -> path = cells AFTER the start,
+#                                               in order, ending at the goal.
+#   - path_found == true  and path empty     -> start already equals goal.
+#   - path_found == false                    -> no route (or start/goal invalid);
+#                                               path is empty.
+
+# Fixed neighbor order makes the search deterministic: the same world always
+# gives the same path. Only the four cardinal directions; no diagonals.
+const DIRECTIONS: Array[Vector2i] = [
+    Vector2i.UP,
+    Vector2i.DOWN,
+    Vector2i.LEFT,
+    Vector2i.RIGHT
+]
+
+var world: Node2D
+
+# Results of the most recent find_path() call, kept for future metrics.
+var path_found := false
+# Number of cells taken off the queue and examined (includes the goal cell).
+var explored_count := 0
+
+func _init(p_world: Node2D) -> void:
+    world = p_world
+
+func find_path(start: Vector2i, goal: Vector2i) -> Array[Vector2i]:
+    path_found = false
+    explored_count = 0
+
+    var no_path: Array[Vector2i] = []
+
+    # A route cannot begin or end on a cell the robot can't occupy.
+    if not _is_free(start) or not _is_free(goal):
+        return no_path
+
+    # came_from[cell] = the cell we stepped from to reach it.
+    # It doubles as the "already visited" set, and lets us rebuild the path.
+    var came_from := {start: start}
+
+    # The queue holds cells waiting to be examined, oldest first.
+    # `head` marks the next one to examine (cheaper than removing from the front).
+    var queue: Array[Vector2i] = [start]
+    var head := 0
+
+    while head < queue.size():
+        var cell: Vector2i = queue[head]
+        head += 1
+        explored_count += 1
+
+        if cell == goal:
+            path_found = true
+            return _build_path(came_from, start, goal)
+
+        for direction in DIRECTIONS:
+            var neighbor := cell + direction
+            if came_from.has(neighbor):
+                continue
+            if not _is_free(neighbor):
+                continue
+            came_from[neighbor] = cell
+            queue.append(neighbor)
+
+    # The queue ran dry without reaching the goal: it is walled off.
+    return no_path
+
+func _is_free(cell: Vector2i) -> bool:
+    return world.in_bounds(cell) and not world.is_blocked(cell)
+
+# Walks backward from the goal to the start, then reverses.
+# The start cell itself is not included.
+func _build_path(came_from: Dictionary, start: Vector2i, goal: Vector2i) -> Array[Vector2i]:
+    var path: Array[Vector2i] = []
+    var cell := goal
+    while cell != start:
+        path.append(cell)
+        cell = came_from[cell]
+    path.reverse()
+    return path
