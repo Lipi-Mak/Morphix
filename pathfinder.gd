@@ -8,8 +8,14 @@ extends RefCounted
 #
 # Usage:
 #   var pathfinder = Pathfinder.new(world)
-#   var path = pathfinder.find_path(start_cell, goal_cell)
+#   var path = pathfinder.find_path(start_cell, goal_cell)             # one cell
+#   var route = pathfinder.find_group_path(start, goal, offsets)       # a formation
 #   if pathfinder.path_found: ...
+#
+# Group planning: the formation is rigid, so it is planned as ONE point, the
+# anchor cell. An anchor position is only walkable if the WHOLE formation fits
+# there (World.formation_fits). Searching anchors this way means the plan can
+# never squeeze the group through a gap that only some Motes could pass.
 #
 # Result convention:
 #   - path_found == true  and path not empty -> path = cells AFTER the start,
@@ -37,14 +43,28 @@ var explored_count := 0
 func _init(p_world: Node2D) -> void:
     world = p_world
 
+# BFS for a single cell.
 func find_path(start: Vector2i, goal: Vector2i) -> Array[Vector2i]:
+    return _search(start, goal, _is_free)
+
+# BFS for a rigid formation. `start_anchor` and `goal_anchor` are anchor cells
+# and `offsets` is the formation shape. Returns the anchor cells AFTER the
+# start, in order, ending at goal_anchor. Same result convention as find_path.
+func find_group_path(start_anchor: Vector2i, goal_anchor: Vector2i, offsets: Array[Vector2i]) -> Array[Vector2i]:
+    var fits := func(anchor: Vector2i) -> bool:
+        return world.formation_fits(anchor, offsets)
+    return _search(start_anchor, goal_anchor, fits)
+
+# The shared BFS. `can_stand(cell)` says whether the thing being planned (one
+# cell, or a whole formation at that anchor) may occupy `cell`.
+func _search(start: Vector2i, goal: Vector2i, can_stand: Callable) -> Array[Vector2i]:
     path_found = false
     explored_count = 0
 
     var no_path: Array[Vector2i] = []
 
-    # A route cannot begin or end on a cell the robot can't occupy.
-    if not _is_free(start) or not _is_free(goal):
+    # A route cannot begin or end on a position that is not allowed.
+    if not can_stand.call(start) or not can_stand.call(goal):
         return no_path
 
     # came_from[cell] = the cell we stepped from to reach it.
@@ -69,7 +89,7 @@ func find_path(start: Vector2i, goal: Vector2i) -> Array[Vector2i]:
             var neighbor := cell + direction
             if came_from.has(neighbor):
                 continue
-            if not _is_free(neighbor):
+            if not can_stand.call(neighbor):
                 continue
             came_from[neighbor] = cell
             queue.append(neighbor)

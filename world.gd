@@ -35,6 +35,21 @@ func in_bounds(cell: Vector2i) -> bool:
 func is_blocked(cell: Vector2i) -> bool:
     return cell in blocked_cells
 
+# True if a formation (an anchor cell plus offsets) fits with its anchor at
+# `anchor`: every cell in bounds, not blocked, and no two Motes in the same cell.
+# Used by both the swarm's manual movement and the group path planner, so the
+# two always agree on what "fits" means.
+func formation_fits(anchor: Vector2i, offsets: Array[Vector2i]) -> bool:
+    var seen := {}
+    for offset in offsets:
+        var cell := anchor + offset
+        if not in_bounds(cell) or is_blocked(cell):
+            return false
+        if seen.has(cell):
+            return false
+        seen[cell] = true
+    return true
+
 # The robot can only start, or finish, on a cell it is allowed to occupy.
 func is_valid_start_cell() -> bool:
     return in_bounds(start_cell) and not is_blocked(start_cell)
