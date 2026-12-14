@@ -1,8 +1,8 @@
 [gd_scene format=3 uid="uid://drh3h8rxwrrgy"]
 
 [ext_resource type="Script" uid="uid://7g1dive7dvi8" path="res://grid.gd" id="1_ig7tw"]
-[ext_resource type="Script" path="res://swarm.gd" id="2_swarm"]
-[ext_resource type="Script" path="res://world.gd" id="3_world"]
+[ext_resource type="Script" uid="uid://rgsn63pb8x5k" path="res://swarm.gd" id="2_swarm"]
+[ext_resource type="Script" uid="uid://dqtj1xxs1hse8" path="res://world.gd" id="3_world"]
 
 [node name="Main" type="Node2D" unique_id=1661301741]
 

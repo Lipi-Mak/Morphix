@@ -20,10 +20,11 @@ extends Node2D
 # another visually. The group decision is only committed once ALL Motes have
 # arrived, and the next decision waits for that.
 #
-# Control modes:
-#   - Manual: hold an arrow key and the group's center walks cell by cell.
-#   - Autonomous: press Space and the swarm plans a BFS route for the center
-#     (through places where the whole group can spread out) and follows it.
+# Decision making: a small finite-state controller (SwarmState) decides what the
+# swarm is doing and which input is accepted. When Space is pressed the swarm
+# PLANS: it first tries the FLEXIBLE formation. If no route exists for it, it
+# tries the COMPACT formation, reorganizes into it (RECONFIGURING) and navigates.
+# If neither works it reports NO_PATH and does not move.
 
 const MOTE_SCENE := preload("res://mote.tscn")
 const Pathfinder := preload("res://pathfinder.gd")
@@ -34,6 +35,11 @@ const LINK_WIDTH := 6.0
 
 # Planned group route: violet, distinct from cyan, yellow and green.
 const ROUTE_COLOR := Color(0.65, 0.55, 0.98, 0.8)
+
+# Status label colors.
+const STATUS_COLOR := Color(0.74, 0.85, 0.95)
+const STATUS_GOOD_COLOR := Color(0.29, 0.87, 0.5)
+const STATUS_BAD_COLOR := Color(1.0, 0.45, 0.45)
 
 # Two Motes count as linked (and get a faint line) when they are at most this
 # many cells apart (rows + columns). The group must always stay linked together,
@@ -46,7 +52,7 @@ const CENTER_WEIGHT := 1
 # Comfortable gap between two Motes, in cells (rows + columns). Gap 1 is a tight
 # clump, gap 2 is "one cell of breathing room" (diagonal, or a cell between).
 const IDEAL_GAP := 2
-# Penalty per pair, times (gap - IDEAL_GAP) squared.
+# Penalty per pair, times (gap - ideal gap) squared.
 const SPACING_WEIGHT := 2
 # Penalty per cell a Mote stands AHEAD of the center along the heading, so the
 # group trails its leader instead of overtaking it.
@@ -77,8 +83,58 @@ const MOTE_STEPS: Array[Vector2i] = [
 # still cannot, it gives up (STALLED) instead of shuffling forever.
 const MAX_REGROUP_STEPS := 12
 
-# How far (in steps through free cells) a Mote may be from the group center.
-# Larger = looser, more varied arrangements. Smaller = tighter cluster.
+# ---- Formation modes ----
+# FLEXIBLE: the default loose swarm. It spreads out (gap 2), may stand up to
+#   `cohesion_radius` steps from the center, and when PLANNING it needs at least
+#   FLEXIBLE_MIN_OPEN free cells in the 3 x 3 block around the center, so it
+#   will not be routed through a 1-wide corridor.
+# COMPACT: a tight cluster (gap 1). Planning only needs three free cells within
+#   COMPACT_RADIUS of the center, so it fits narrow passages, and "is compact"
+#   means every Mote is within COMPACT_RADIUS. While travelling, a Mote may trail
+#   up to COMPACT_TRAVEL_RADIUS steps behind the center, so a line of Motes can
+#   follow its leader around a corner one step at a time.
+enum FormationMode { FLEXIBLE, COMPACT }
+
+const COMPACT_RADIUS := 1
+const COMPACT_TRAVEL_RADIUS := 2
+const COMPACT_GAP := 1
+
+# COMPACT mode only: penalty for each Mote outside the COMPACT_RADIUS zone around
+# the center. It is larger than the movement and wall terms, so compactness wins
+# whenever it is possible and cannot be lost to a tie-break.
+const COMPACT_PULL := 10
+const FLEXIBLE_MIN_OPEN := 6
+
+# ---- Finite-state controller ----
+#   IDLE           at rest, waiting; arrow keys and Space accepted
+#   MANUAL         driven by the arrow keys; arrow keys and Space accepted
+#   PLANNING       choosing a strategy; all input ignored
+#   RECONFIGURING  moving into the COMPACT formation; all input ignored
+#   NAVIGATING     following a route; all input ignored
+#   SUCCESS        reached the goal; arrow keys and Space accepted
+#   NO_PATH        no strategy found a route; the arrangement is preserved
+#   STALLED        could not continue; the arrangement is preserved
+# R cancels every state and restores the starting swarm.
+enum SwarmState {
+    IDLE,
+    MANUAL,
+    PLANNING,
+    RECONFIGURING,
+    NAVIGATING,
+    SUCCESS,
+    NO_PATH,
+    STALLED
+}
+
+# How long PLANNING lasts, in seconds, so the status can be read. The planner
+# itself is instant.
+const PLANNING_PAUSE := 0.4
+
+# If reconfiguring has not finished after this many steps it gives up.
+const MAX_RECONFIG_STEPS := 8
+
+# How far (in steps through free cells) a FLEXIBLE Mote may be from the group
+# center. Larger = looser, more varied arrangements. Smaller = tighter cluster.
 @export var cohesion_radius := 3
 
 # Motes start their glide one after another, front-most first, this many seconds
@@ -127,16 +183,18 @@ var settled := true
 
 var regroup_steps := 0
 
-# Autonomous navigation status. Separate from `moving` (which only describes
-# the glide) so the IDLE/MOVING colors keep their meaning.
-enum NavStatus {
-    NONE,          # nothing planned; manual control
-    FOLLOWING,     # walking a group BFS route; arrow keys are ignored
-    GOAL_REACHED,  # the route finished with the center on the goal and the swarm settled
-    NO_PATH,       # the last plan found no route for the group
-    STALLED        # the route could not continue (the group could not keep up)
-}
-var nav_status: NavStatus = NavStatus.NONE
+var state: SwarmState = SwarmState.IDLE
+var formation_mode: FormationMode = FormationMode.FLEXIBLE
+
+# Why the swarm is in its current state (shown next to the status, printed on
+# failures). Also the planner's results, kept for future metrics.
+var status_note := ""
+var strategy_name := ""
+var flexible_explored := 0
+var compact_explored := 0
+
+var planning_time_left := 0.0
+var reconfig_steps := 0
 
 # The group route, as CENTER cells. `route` holds the centers still to visit
 # AFTER `route_start`; `route_index` is the next one. route_start is kept so the
@@ -145,11 +203,12 @@ var route: Array[Vector2i] = []
 var route_index := 0
 var route_start := Vector2i.ZERO
 
-# Space was pressed; the plan is made at the next cell boundary so the group
+# Space was pressed; planning starts at the next cell boundary so the group
 # never plans from a half-way position.
 var navigate_requested := false
 
 var pathfinder
+var status_label: Label
 
 @onready var world: Node2D = $"../World"
 
@@ -167,8 +226,17 @@ func _ready() -> void:
         motes.append(mote)
         mote_cells.append(Vector2i.ZERO)
 
+    # Small status text in the free strip below the grid.
+    status_label = Label.new()
+    status_label.position = Vector2(8, 624)
+    status_label.add_theme_font_size_override("font_size", 14)
+    add_child(status_label)
+
     if not _spawn_is_valid():
         push_warning("Swarm: spawn_offsets do not give every Mote its own free cell near start_cell %s." % world.start_cell)
+
+    # A changed layout makes any plan and any Mote position suspect: start over.
+    world.layout_changed.connect(reset_formation)
 
     reset_formation()
 
@@ -196,12 +264,15 @@ func _physics_process(delta: float) -> void:
         reset_formation()
         return
 
-    # Space is ignored while a route is already being followed.
-    if Input.is_action_just_pressed("navigate") and nav_status != NavStatus.FOLLOWING:
+    # Space only counts in states that accept input (not while planning,
+    # reconfiguring or navigating).
+    if Input.is_action_just_pressed("navigate") and _accepts_input():
         navigate_requested = true
 
     if moving:
         _advance_move(delta)
+    elif state == SwarmState.PLANNING:
+        _tick_planning(delta)
     else:
         _choose_next_move()
 
@@ -209,8 +280,14 @@ func _physics_process(delta: float) -> void:
     if moving:
         queue_redraw()
 
-# Puts the swarm back at its starting arrangement, IDLE, with no move pending.
-# It also cancels group navigation and clears the route.
+# Arrow keys and Space are only accepted in these states.
+func _accepts_input() -> bool:
+    return state == SwarmState.IDLE or state == SwarmState.MANUAL \
+        or state == SwarmState.SUCCESS or state == SwarmState.NO_PATH \
+        or state == SwarmState.STALLED
+
+# Puts the swarm back at its starting arrangement, FLEXIBLE and IDLE, with no
+# move pending. It cancels every state: planning, reconfiguring and navigating.
 # Works even if a move is in progress.
 func reset_formation() -> void:
     moving = false
@@ -225,8 +302,13 @@ func reset_formation() -> void:
     # the swarm actually moves.
     settled = true
     regroup_steps = 0
+    reconfig_steps = 0
+    planning_time_left = 0.0
     navigate_requested = false
+    formation_mode = FormationMode.FLEXIBLE
+    strategy_name = ""
     _clear_route()
+    _set_state(SwarmState.IDLE)
     queue_redraw()
 
 # Advances every gliding Mote toward its target. The group finishes together:
@@ -256,21 +338,29 @@ func _advance_move(delta: float) -> void:
 # Called whenever every Mote is exactly on a cell center. Decides the group's
 # next step and returns true if any Mote started to glide.
 func _choose_next_move() -> bool:
+    # A Space press starts planning, but only from a state that accepts input.
     if navigate_requested:
         navigate_requested = false
-        _plan_route()
+        if _accepts_input():
+            _start_planning()
+            return false
+
+    if state == SwarmState.PLANNING:
+        return false
+    if state == SwarmState.RECONFIGURING:
+        return _reconfigure_step()
 
     # 1. Where would the group like its center to go next?
     var wants_advance := false
     var desired := anchor_cell
     var step_heading := heading
 
-    if nav_status == NavStatus.FOLLOWING:
+    if state == SwarmState.NAVIGATING:
         if route_index < route.size():
             desired = route[route_index]
             step_heading = desired - anchor_cell
             wants_advance = true
-    else:
+    elif _accepts_input():
         var direction := _read_direction()
         if direction != Vector2i.ZERO:
             desired = anchor_cell + direction
@@ -282,12 +372,11 @@ func _choose_next_move() -> bool:
     if wants_advance:
         var arrangement := _best_arrangement(desired, step_heading, MOVE_COST, true)
         if not arrangement.is_empty():
-            if nav_status != NavStatus.FOLLOWING and nav_status != NavStatus.NONE:
-                _clear_route()   # manual driving makes an old route/status out of date
-                queue_redraw()
             regroup_steps = 0
-            if nav_status == NavStatus.FOLLOWING:
+            if state == SwarmState.NAVIGATING:
                 route_index += 1
+            else:
+                _enter_manual()
             return _begin_step(desired, step_heading, arrangement)
 
         # Could not advance (blocked, out of bounds, too cramped, or Motes too
@@ -306,19 +395,28 @@ func _choose_next_move() -> bool:
             if wants_advance:
                 regroup_steps += 1
                 if regroup_steps > MAX_REGROUP_STEPS:
-                    _stall()
+                    _fail(SwarmState.STALLED, "the Motes could not keep up with the route")
                     return false
             return _begin_step(anchor_cell, heading, arrangement)
         settled = true
 
-    # 4. Nothing to do. If a route was being followed, say how it ended.
-    if nav_status == NavStatus.FOLLOWING:
+    # 4. Nothing to do. Say how a route or a manual drive ended.
+    if state == SwarmState.NAVIGATING:
         if wants_advance:
-            _stall()
+            _fail(SwarmState.STALLED, "the Motes could not keep up with the route")
         else:
-            nav_status = NavStatus.GOAL_REACHED
-            print("Swarm BFS: GOAL REACHED, center at %s, Motes at %s." % [anchor_cell, mote_cells])
+            _set_state(SwarmState.SUCCESS)
+            print("Swarm: GOAL REACHED, center at %s, Motes at %s." % [anchor_cell, mote_cells])
+    elif state == SwarmState.MANUAL:
+        _set_state(SwarmState.IDLE)
     return false
+
+# A manual step is starting: an old route or result no longer applies.
+func _enter_manual() -> void:
+    if state == SwarmState.SUCCESS or state == SwarmState.NO_PATH or state == SwarmState.STALLED:
+        _clear_route()
+        queue_redraw()
+    _set_state(SwarmState.MANUAL)
 
 # Starts everyone gliding to `new_cells` (centered on `new_anchor`) at the same
 # time. Motes whose cell does not change simply stay put. If nobody needs to
@@ -344,6 +442,186 @@ func _begin_step(new_anchor: Vector2i, new_heading: Vector2i, new_cells: Array[V
     anchor_cell = new_anchor
     settled = false
     return false
+
+# ---------- State and status ----------
+
+func _set_state(new_state: SwarmState) -> void:
+    state = new_state
+    if new_state != SwarmState.NO_PATH and new_state != SwarmState.STALLED:
+        status_note = ""
+    _update_status()
+
+func _status_text() -> String:
+    var mode_name := "COMPACT" if formation_mode == FormationMode.COMPACT else "FLEXIBLE"
+    var text := ""
+    match state:
+        SwarmState.IDLE:
+            text = "IDLE"
+        SwarmState.MANUAL:
+            text = "MANUAL CONTROL"
+        SwarmState.PLANNING:
+            text = "PLANNING"
+        SwarmState.RECONFIGURING:
+            text = "RECONFIGURING -> COMPACT"
+        SwarmState.NAVIGATING:
+            text = "NAVIGATING (%s)" % mode_name
+        SwarmState.SUCCESS:
+            text = "GOAL REACHED"
+        SwarmState.NO_PATH:
+            text = "NO PATH"
+        SwarmState.STALLED:
+            text = "STALLED"
+    if status_note != "":
+        text += ": " + status_note
+    return text
+
+func _update_status() -> void:
+    if status_label == null:
+        return
+    status_label.text = _status_text()
+    var color := STATUS_COLOR
+    if state == SwarmState.SUCCESS:
+        color = STATUS_GOOD_COLOR
+    elif state == SwarmState.NO_PATH or state == SwarmState.STALLED:
+        color = STATUS_BAD_COLOR
+    status_label.add_theme_color_override("font_color", color)
+
+# Enters NO_PATH or STALLED. Nothing moves: `settled` is set so the swarm does
+# not tidy its arrangement either, and the current safe arrangement is kept.
+func _fail(failure_state: SwarmState, reason: String) -> void:
+    status_note = reason
+    _set_state(failure_state)
+    settled = true
+    print("Swarm: %s - %s." % ["NO PATH" if failure_state == SwarmState.NO_PATH else "STALLED", reason])
+    queue_redraw()
+
+# ---------- Strategy planner ----------
+
+func _start_planning() -> void:
+    _clear_route()
+    planning_time_left = PLANNING_PAUSE
+    _set_state(SwarmState.PLANNING)
+    queue_redraw()
+
+func _tick_planning(delta: float) -> void:
+    planning_time_left -= delta
+    if planning_time_left <= 0.0:
+        _run_planner()
+
+# Picks a strategy using only measurable rules:
+#   1. FLEXIBLE: a group route where the center has room to spread out.
+#   2. COMPACT: if no flexible route exists, a route for a tight cluster. The
+#      swarm first has to fit that cluster around its current center.
+#   3. Neither works: NO_PATH.
+func _run_planner() -> void:
+    var count := motes.size()
+
+    # Strategy 1: FLEXIBLE
+    var flexible_route: Array[Vector2i] = pathfinder.find_group_path(
+        anchor_cell, world.goal_cell, count, cohesion_radius, FLEXIBLE_MIN_OPEN)
+    flexible_explored = pathfinder.explored_count
+    if pathfinder.path_found:
+        formation_mode = FormationMode.FLEXIBLE
+        strategy_name = "FLEXIBLE"
+        print("Swarm planner: FLEXIBLE route found, %d steps, %d cells explored." % [
+            flexible_route.size(), flexible_explored])
+        _begin_route(flexible_route)
+        return
+
+    print("Swarm planner: no FLEXIBLE route (%d cells explored). Trying COMPACT." % flexible_explored)
+
+    # Strategy 2: COMPACT. Can the Motes even gather around the current center?
+    if not world.cluster_fits(anchor_cell, count, COMPACT_RADIUS):
+        _fail(SwarmState.NO_PATH, "no flexible route, and a compact group does not fit around %s" % anchor_cell)
+        return
+
+    var compact_route: Array[Vector2i] = pathfinder.find_group_path(
+        anchor_cell, world.goal_cell, count, COMPACT_RADIUS)
+    compact_explored = pathfinder.explored_count
+    if not pathfinder.path_found:
+        _fail(SwarmState.NO_PATH, "no flexible route (%d explored) and no compact route (%d explored)" % [
+            flexible_explored, compact_explored])
+        return
+
+    formation_mode = FormationMode.COMPACT
+    strategy_name = "COMPACT"
+    print("Swarm planner: COMPACT route found, %d steps, %d cells explored." % [
+        compact_route.size(), compact_explored])
+    _begin_route(compact_route)
+
+    # Gather into the compact cluster first, unless the Motes are already in it.
+    if state == SwarmState.NAVIGATING and not _is_compact(mote_cells, anchor_cell):
+        reconfig_steps = 0
+        _set_state(SwarmState.RECONFIGURING)
+        print("Swarm planner: reconfiguring into a compact formation.")
+
+# Stores the chosen route and starts following it (or finishes at once if the
+# center is already on the goal).
+func _begin_route(chosen: Array[Vector2i]) -> void:
+    route = chosen
+    route_index = 0
+    route_start = anchor_cell
+    regroup_steps = 0
+    settled = false
+
+    if route.is_empty():
+        _set_state(SwarmState.SUCCESS)
+        print("Swarm: GOAL REACHED, the center is already on the goal %s." % world.goal_cell)
+    else:
+        # Face the first step so the Motes trail behind the direction of travel.
+        heading = route[0] - anchor_cell
+        _set_state(SwarmState.NAVIGATING)
+    queue_redraw()
+
+func _clear_route() -> void:
+    route.clear()
+    route_index = 0
+
+# ---------- Reconfiguring ----------
+
+# One step of gathering into the COMPACT formation, using ordinary one-cell
+# Mote steps (staggered glides, unique cells, never blocked or out of bounds).
+# Moving is free here, so lagging Motes always close up; it ends when no step
+# improves the arrangement. Then the swarm checks that it really is compact.
+func _reconfigure_step() -> bool:
+    var arrangement := _best_arrangement(anchor_cell, heading, 0)
+    if not arrangement.is_empty() and arrangement != mote_cells:
+        reconfig_steps += 1
+        if reconfig_steps > MAX_RECONFIG_STEPS:
+            _fail(SwarmState.STALLED, "reconfiguration into a compact formation did not finish")
+            return false
+        return _begin_step(anchor_cell, heading, arrangement)
+
+    if _is_compact(mote_cells, anchor_cell):
+        _set_state(SwarmState.NAVIGATING)
+        print("Swarm planner: compact formation ready. Navigating.")
+        return _choose_next_move()
+
+    _fail(SwarmState.STALLED, "the Motes could not gather into a compact formation")
+    return false
+
+# True if every Mote is within COMPACT_RADIUS steps of the center (and so the
+# group is one tight cluster).
+func _is_compact(cells: Array[Vector2i], center: Vector2i) -> bool:
+    var near: Array[Vector2i] = world.cells_near(center, COMPACT_RADIUS)
+    for cell in cells:
+        if not near.has(cell):
+            return false
+    return _is_linked(cells)
+
+# ---------- Formation mode rules ----------
+
+# The cohesion radius that is a HARD rule right now. COMPACT travel keeps every
+# Mote within COMPACT_TRAVEL_RADIUS steps of the center (tighter than FLEXIBLE).
+# While RECONFIGURING the wider flexible radius applies, so Motes that are
+# farther away can step inward.
+func _hard_radius() -> int:
+    if formation_mode == FormationMode.COMPACT and state != SwarmState.RECONFIGURING:
+        return COMPACT_TRAVEL_RADIUS
+    return cohesion_radius
+
+func _ideal_gap() -> int:
+    return COMPACT_GAP if formation_mode == FormationMode.COMPACT else IDEAL_GAP
 
 # ---------- Timing of the glide ----------
 
@@ -410,14 +688,18 @@ func _start_delays(new_cells: Array[Vector2i], new_heading: Vector2i) -> Array[f
 # glide, so the center never runs ahead of the visible swarm. The cheapest
 # mover is chosen, which is usually the leader stepping forward while the
 # followers lag a step.
+#
+# The formation mode changes two things: the cohesion radius that is a hard rule
+# (see _hard_radius) and the comfortable gap between Motes (see _ideal_gap).
 func _best_arrangement(center: Vector2i, step_heading: Vector2i, move_cost: int = MOVE_COST, must_move: bool = false) -> Array[Vector2i]:
     var result: Array[Vector2i] = []
-    if not world.cluster_fits(center, motes.size(), cohesion_radius):
+    var radius := _hard_radius()
+    if not world.cluster_fits(center, motes.size(), radius):
         return result
 
     # The cells the swarm may use, each with its number of wall contacts.
     var region := {}
-    for cell in world.cells_near(center, cohesion_radius):
+    for cell in world.cells_near(center, radius):
         region[cell] = _wall_contacts(cell)
 
     # What each Mote may do: stay or step, as long as it ends up in the region.
@@ -432,7 +714,15 @@ func _best_arrangement(center: Vector2i, step_heading: Vector2i, move_cost: int 
             return result    # this Mote cannot get anywhere near the center
         options.append(cell_options)
 
-    var context := {"center": center, "heading": step_heading, "region": region, "move_cost": move_cost, "must_move": must_move}
+    # COMPACT mode: the cells that count as "compact" (within COMPACT_RADIUS).
+    var compact_zone := {}
+    if formation_mode == FormationMode.COMPACT:
+        for cell in world.cells_near(center, COMPACT_RADIUS):
+            compact_zone[cell] = true
+
+    var context := {"center": center, "heading": step_heading, "region": region,
+        "move_cost": move_cost, "must_move": must_move, "ideal_gap": _ideal_gap(),
+        "compact_zone": compact_zone}
     var best := {"score": 1 << 30, "movers": 1 << 30, "cells": result}
     var chosen: Array[Vector2i] = []
     _search_arrangements(0, options, chosen, context, best)
@@ -483,27 +773,32 @@ func _consider_arrangement(cells: Array[Vector2i], context: Dictionary, best: Di
 # How good an arrangement is, ignoring how far the Motes have to move to get
 # there. Lower is better. Terms (weights are the constants at the top):
 #   - center: each Mote's squared distance from the group center,
-#   - spacing: each pair's gap should be about IDEAL_GAP cells,
+#   - spacing: each pair's gap should be about the mode's ideal gap
+#     (IDEAL_GAP when flexible, COMPACT_GAP when compact),
 #   - heading: Motes should not stand ahead of the center,
 #   - walls: Motes prefer cells that do not touch walls or the grid edge,
-#   - leader: one Mote should stand on the center cell.
+#   - leader: one Mote should stand on the center cell,
+#   - compact pull (COMPACT mode only): Motes should be within COMPACT_RADIUS.
 # A V, a staggered group and a loose triangle can all score the same, which is
 # what lets the swarm take different shapes in different situations.
 func _arrangement_cost(cells: Array[Vector2i], context: Dictionary) -> int:
     var center: Vector2i = context["center"]
     var step_heading: Vector2i = context["heading"]
     var region: Dictionary = context["region"]
+    var compact_zone: Dictionary = context.get("compact_zone", {})
     var cost := 0
 
     for cell in cells:
         var offset := cell - center
         cost += CENTER_WEIGHT * offset.length_squared()
+        if not compact_zone.is_empty() and not compact_zone.has(cell):
+            cost += COMPACT_PULL
         cost += AHEAD_WEIGHT * max(0, offset.x * step_heading.x + offset.y * step_heading.y)
         cost += WALL_WEIGHT * region[cell]
 
     for i in cells.size():
         for j in range(i + 1, cells.size()):
-            var gap := _cell_gap(cells[i], cells[j]) - IDEAL_GAP
+            var gap := _cell_gap(cells[i], cells[j]) - int(context["ideal_gap"])
             cost += SPACING_WEIGHT * gap * gap
 
     if not cells.has(center):
@@ -554,39 +849,6 @@ func _read_direction() -> Vector2i:
     if Input.is_action_pressed("ui_right"):
         return Vector2i.RIGHT
     return Vector2i.ZERO
-
-# ---------- Autonomous group navigation ----------
-
-# Plans a BFS route of center cells from the current center to World.goal_cell.
-# Only centers where the whole group can spread out are explored.
-func _plan_route() -> void:
-    route_start = anchor_cell
-    route = pathfinder.find_group_path(anchor_cell, world.goal_cell, motes.size(), cohesion_radius)
-    route_index = 0
-    regroup_steps = 0
-
-    if not pathfinder.path_found:
-        nav_status = NavStatus.NO_PATH
-        print("Swarm BFS: NO PATH from center %s to goal %s (%d cells explored). The swarm stays put." % [
-            anchor_cell, world.goal_cell, pathfinder.explored_count])
-    elif route.is_empty():
-        nav_status = NavStatus.GOAL_REACHED
-        print("Swarm BFS: GOAL REACHED, the center is already on the goal %s." % world.goal_cell)
-    else:
-        nav_status = NavStatus.FOLLOWING
-        print("Swarm BFS: route found, %d steps, %d cells explored. Moving the swarm." % [
-            route.size(), pathfinder.explored_count])
-
-    queue_redraw()
-
-func _stall() -> void:
-    nav_status = NavStatus.STALLED
-    print("Swarm BFS: STALLED at center %s, the Motes could not keep up with the route. Navigation stopped." % anchor_cell)
-
-func _clear_route() -> void:
-    route.clear()
-    route_index = 0
-    nav_status = NavStatus.NONE
 
 # ---------- Drawing ----------
 

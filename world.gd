@@ -13,9 +13,46 @@ const OBSTACLE_SCENE := preload("res://obstacle.tscn")
 # Cells the robot may not enter, as (column, row). (0, 0) is the top-left cell.
 @export var blocked_cells: Array[Vector2i] = []
 
+# Demo scenario for testing strategy selection (off by default, so the layout
+# above is unchanged). When on, three solid columns (16 to 18) are added to the
+# obstacles, leaving a single 1-wide corridor at row 6. A loosely spread swarm
+# has no room there, a compact one does. It can be switched while the game runs.
+@export var demo_corridor := false:
+    set = _set_demo_corridor
+
+# Sent when the layout changes while the game is running (the demo flag was
+# switched). Anything holding a plan or a position, like the Swarm, restarts.
+signal layout_changed
+
+const DEMO_WALL_COLUMNS: Array[int] = [16, 17, 18]
+const DEMO_CORRIDOR_ROW := 6
+
 # Where the robot begins and where it should end up, as (column, row).
 @export var start_cell := Vector2i(5, 6)
 @export var goal_cell := Vector2i(20, 6)
+
+# The blocked cells exactly as the scene defines them, before the demo corridor.
+var _base_blocked_cells: Array[Vector2i] = []
+
+# The obstacle scenes this World has spawned, so they can be replaced, never doubled.
+var _obstacle_nodes: Array[Node] = []
+
+# True once the final blocked cells have been built.
+var _layout_built := false
+
+# Initialization order (each step uses the result of the one before):
+#   1. _enter_tree: take the default blocked cells from the scene, add the demo
+#      corridor if it is on, remove duplicates. This is the FINAL blocked_cells.
+#      It runs before any node's _ready, so the Swarm and the planner always see
+#      the final set no matter where they sit in the scene tree.
+#   2. _ready: spawn one obstacle scene for every cell of that final set.
+# Switching demo_corridor while the game runs repeats both steps (see
+# _set_demo_corridor), so the obstacles and blocked_cells never disagree.
+func _enter_tree() -> void:
+    if not _layout_built:
+        _base_blocked_cells = blocked_cells.duplicate()
+        _layout_built = true
+        _build_final_blocked_cells()
 
 func _ready() -> void:
     _spawn_obstacles()
@@ -72,6 +109,17 @@ func cells_near(center: Vector2i, radius: int) -> Array[Vector2i]:
             found.append(neighbor)
     return found
 
+# How many cells of the 3 x 3 block around `cell` (the cell itself included) a
+# Mote may stand on. 9 = open ground, 3 = a 1-wide corridor. It measures how
+# much room a loosely spread group has around its center.
+func free_cells_around(cell: Vector2i) -> int:
+    var count := 0
+    for dx in range(-1, 2):
+        for dy in range(-1, 2):
+            if is_free(cell + Vector2i(dx, dy)):
+                count += 1
+    return count
+
 # True if a group of `count` Motes can be centered on `anchor`: the center is
 # free and enough free cells are near it for every Mote to have its own cell.
 # Used by the swarm's moves and by the group path planner, so both agree on
@@ -95,11 +143,54 @@ func cell_to_world(cell: Vector2i) -> Vector2:
 func world_to_cell(position: Vector2) -> Vector2i:
     return Vector2i((position / cell_size).floor())
 
-# Creates one visible obstacle (with its collider) for each blocked cell.
+# blocked_cells = the scene's cells, plus the demo corridor walls when it is on,
+# with every cell listed once.
+func _build_final_blocked_cells() -> void:
+    var final_cells: Array[Vector2i] = []
+    for cell in _base_blocked_cells:
+        if not final_cells.has(cell):
+            final_cells.append(cell)
+    if demo_corridor:
+        for cell in _demo_corridor_cells():
+            if not final_cells.has(cell):
+                final_cells.append(cell)
+    blocked_cells = final_cells
+
+# The wall columns, with the corridor row left open.
+func _demo_corridor_cells() -> Array[Vector2i]:
+    var cells: Array[Vector2i] = []
+    for column in DEMO_WALL_COLUMNS:
+        for row in rows:
+            if row != DEMO_CORRIDOR_ROW:
+                cells.append(Vector2i(column, row))
+    return cells
+
+func _set_demo_corridor(value: bool) -> void:
+    if value == demo_corridor:
+        return
+    demo_corridor = value
+    # Before the World is in the tree the normal initialization will handle it.
+    if not _layout_built:
+        return
+    _build_final_blocked_cells()
+    if is_node_ready():
+        _spawn_obstacles()
+    layout_changed.emit()
+
+# Creates one visible obstacle (with its collider) for every blocked cell. Any
+# obstacle spawned earlier is removed first, so calling this again never
+# leaves duplicates.
 func _spawn_obstacles() -> void:
+    for node in _obstacle_nodes:
+        if is_instance_valid(node):
+            remove_child(node)
+            node.queue_free()
+    _obstacle_nodes.clear()
+
     for cell in blocked_cells:
         var obstacle := OBSTACLE_SCENE.instantiate()
         # obstacle.tscn draws from its top-left corner, so subtract half a cell
         # from the cell center.
         obstacle.position = cell_to_world(cell) - Vector2(cell_size, cell_size) / 2.0
         add_child(obstacle)
+        _obstacle_nodes.append(obstacle)

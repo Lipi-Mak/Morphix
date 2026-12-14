@@ -52,10 +52,13 @@ func find_path(start: Vector2i, goal: Vector2i) -> Array[Vector2i]:
 # BFS for a group of `group_size` Motes that stay within `cohesion_radius` steps
 # of their center. `start_anchor` and `goal_anchor` are center cells. Returns the
 # anchor cells AFTER the start, in order, ending at goal_anchor. Same result
-# convention as find_path.
-func find_group_path(start_anchor: Vector2i, goal_anchor: Vector2i, group_size: int, cohesion_radius: int) -> Array[Vector2i]:
+# convention as find_path. `min_open_cells` is how many of the 9 cells around a
+# center must be free (0 = no requirement): a loosely spread group needs room
+# around its center, a compact one does not.
+func find_group_path(start_anchor: Vector2i, goal_anchor: Vector2i, group_size: int, cohesion_radius: int, min_open_cells: int = 0) -> Array[Vector2i]:
     var fits := func(anchor: Vector2i) -> bool:
-        return world.cluster_fits(anchor, group_size, cohesion_radius)
+        return world.cluster_fits(anchor, group_size, cohesion_radius) \
+            and world.free_cells_around(anchor) >= min_open_cells
     return _search(start_anchor, goal_anchor, fits)
 
 # The shared BFS. `can_stand(cell)` says whether the thing being planned (one
