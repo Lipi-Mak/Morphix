@@ -8,14 +8,22 @@ const START_FILL := Color(0.35, 0.88, 1.0, 0.14)
 const GOAL_FILL := Color(0.29, 0.87, 0.5, 0.28)
 const GOAL_COLOR := Color("#4ADE80")
 
+# Hazard strip (demo_bridge): ground that does not exist. Dark red with hatching,
+# clearly different from the gray solid obstacles.
+const HAZARD_FILL := Color(0.55, 0.1, 0.14, 0.38)
+const HAZARD_HATCH := Color(0.9, 0.3, 0.3, 0.45)
+
 # Grid size comes from the World node so there is only one copy of these numbers.
 @onready var world: Node2D = $"../World"
 
 func _ready() -> void:
+    # The hazard strip can change while the game runs (demo flag).
+    world.layout_changed.connect(queue_redraw)
     queue_redraw()
 
 func _draw() -> void:
     # Markers are drawn first so the grid lines, Mote and obstacles sit on top.
+    _draw_hazard_cells()
     _draw_start_marker()
     _draw_goal_marker()
 
@@ -45,3 +53,15 @@ func _draw_goal_marker() -> void:
     draw_rect(rect.grow(-4.0), GOAL_COLOR, false, 2.0)
     # Target ring at the exact cell center.
     draw_arc(world.cell_to_world(world.goal_cell), world.cell_size * 0.22, 0.0, TAU, 32, GOAL_COLOR, 2.0, true)
+
+# Each hazard cell: a dark red wash with two diagonal hatch lines.
+func _draw_hazard_cells() -> void:
+    for cell in world.hazard_cells:
+        var rect := _cell_rect(cell)
+        draw_rect(rect, HAZARD_FILL, true)
+        var inset := 6.0
+        var a := rect.position + Vector2(inset, rect.size.y - inset)
+        var b := rect.position + Vector2(rect.size.x - inset, inset)
+        draw_line(a, b, HAZARD_HATCH, 2.0, true)
+        draw_line(a + Vector2(0, -rect.size.y * 0.45), b + Vector2(-rect.size.x * 0.45, 0), HAZARD_HATCH, 2.0, true)
+        draw_line(a + Vector2(rect.size.x * 0.45, 0), b + Vector2(0, rect.size.y * 0.45), HAZARD_HATCH, 2.0, true)

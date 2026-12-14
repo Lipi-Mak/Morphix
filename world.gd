@@ -20,6 +20,20 @@ const OBSTACLE_SCENE := preload("res://obstacle.tscn")
 @export var demo_corridor := false:
     set = _set_demo_corridor
 
+# Demo scenario for the BRIDGE formation (off by default). When on, columns 16
+# and 17 become a HAZARD strip over the full height: ground that does not exist.
+# A hazard cell is not a solid obstacle, it is unsupported, so no normal Mote may
+# stand on it (see is_free). Only a bridge line can cross it (see bridge_line_valid).
+# A solid obstacle in the same cell wins. Use one demo flag at a time.
+@export var demo_bridge := false:
+    set = _set_demo_bridge
+
+const DEMO_BRIDGE_COLUMNS: Array[int] = [16, 17]
+
+# The unsupported cells. Empty on the default map. Built together with
+# blocked_cells, so everything reads one final layout.
+var hazard_cells: Array[Vector2i] = []
+
 # Sent when the layout changes while the game is running (the demo flag was
 # switched). Anything holding a plan or a position, like the Swarm, restarts.
 signal layout_changed
@@ -80,9 +94,47 @@ const NEIGHBOR_STEPS: Array[Vector2i] = [
     Vector2i.RIGHT
 ]
 
-# True if a Mote may stand on the cell: inside the grid and not an obstacle.
+# True if the cell is an unsupported hazard cell (see demo_bridge).
+func is_hazard(cell: Vector2i) -> bool:
+    return cell in hazard_cells
+
+# True if the world has a hazard strip, i.e. a bridge scenario is active.
+func has_hazards() -> bool:
+    return not hazard_cells.is_empty()
+
+# True if a normal Mote may stand on the cell: inside the grid, not a solid
+# obstacle and not a hazard. Ground cells only. FLEXIBLE and COMPACT planning,
+# manual movement and the arrangement search all use this, so none of them can
+# cross a hazard.
 func is_free(cell: Vector2i) -> bool:
-    return in_bounds(cell) and not is_blocked(cell)
+    return in_bounds(cell) and not is_blocked(cell) and not is_hazard(cell)
+
+# ---- The bridge rule ----
+# A BRIDGE is a straight, contiguous line of Motes. `front` is the leading cell
+# and the other cells trail behind it, opposite to `direction`, one Mote per
+# cell. The line is valid at `front` when:
+#   1. every cell is on the grid and is not a solid obstacle (hazard cells ARE
+#      allowed), and
+#   2. at least one Mote stands on solid ground (the anchor).
+# The Motes of a straight line are side by side, so they are all connected to
+# that anchor, and the Motes over hazard cells are supported by it. A gap of W
+# hazard cells in a row can therefore be crossed only by a line of at least W + 1
+# Motes. The swarm crosses by moving the whole line one cell at a time, and every
+# step it commits is a valid line.
+func bridge_line_cells(front: Vector2i, direction: Vector2i, count: int) -> Array[Vector2i]:
+    var cells: Array[Vector2i] = []
+    for k in count:
+        cells.append(front - direction * k)
+    return cells
+
+func bridge_line_valid(front: Vector2i, direction: Vector2i, count: int) -> bool:
+    var anchored := false
+    for cell in bridge_line_cells(front, direction, count):
+        if not in_bounds(cell) or is_blocked(cell):
+            return false
+        if not is_hazard(cell):
+            anchored = true
+    return anchored
 
 # The free cells a group centered on `center` can spread over: every free cell
 # within `radius` steps of the center, counting steps THROUGH free cells only.
@@ -129,10 +181,10 @@ func cluster_fits(anchor: Vector2i, count: int, radius: int) -> bool:
 
 # The robot can only start, or finish, on a cell it is allowed to occupy.
 func is_valid_start_cell() -> bool:
-    return in_bounds(start_cell) and not is_blocked(start_cell)
+    return is_free(start_cell)
 
 func is_valid_goal_cell() -> bool:
-    return in_bounds(goal_cell) and not is_blocked(goal_cell)
+    return is_free(goal_cell)
 
 # Pixel position of the CENTER of a cell.
 func cell_to_world(cell: Vector2i) -> Vector2:
@@ -156,6 +208,14 @@ func _build_final_blocked_cells() -> void:
                 final_cells.append(cell)
     blocked_cells = final_cells
 
+    # Hazard cells, each once, and never on top of a solid obstacle.
+    var final_hazards: Array[Vector2i] = []
+    if demo_bridge:
+        for cell in _demo_bridge_cells():
+            if not final_cells.has(cell) and not final_hazards.has(cell):
+                final_hazards.append(cell)
+    hazard_cells = final_hazards
+
 # The wall columns, with the corridor row left open.
 func _demo_corridor_cells() -> Array[Vector2i]:
     var cells: Array[Vector2i] = []
@@ -164,6 +224,23 @@ func _demo_corridor_cells() -> Array[Vector2i]:
             if row != DEMO_CORRIDOR_ROW:
                 cells.append(Vector2i(column, row))
     return cells
+
+# The hazard strip: every row of the demo columns.
+func _demo_bridge_cells() -> Array[Vector2i]:
+    var cells: Array[Vector2i] = []
+    for column in DEMO_BRIDGE_COLUMNS:
+        for row in rows:
+            cells.append(Vector2i(column, row))
+    return cells
+
+func _set_demo_bridge(value: bool) -> void:
+    if value == demo_bridge:
+        return
+    demo_bridge = value
+    if not _layout_built:
+        return
+    _build_final_blocked_cells()
+    layout_changed.emit()
 
 func _set_demo_corridor(value: bool) -> void:
     if value == demo_corridor:

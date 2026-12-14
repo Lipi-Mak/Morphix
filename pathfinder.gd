@@ -61,6 +61,18 @@ func find_group_path(start_anchor: Vector2i, goal_anchor: Vector2i, group_size: 
             and world.free_cells_around(anchor) >= min_open_cells
     return _search(start_anchor, goal_anchor, fits)
 
+# BFS for a BRIDGE: a straight line of `group_size` Motes pointing along
+# `direction`. The search moves the line's FRONT cell. A front position is only
+# walkable if the line there is valid under World.bridge_line_valid (all cells
+# on the grid and not solid, and at least one Mote on solid ground), so the
+# route may cross hazard cells only while the line stays anchored. Returns the
+# front cells AFTER the start, ending at goal_front. Same result convention as
+# find_path.
+func find_bridge_path(start_front: Vector2i, goal_front: Vector2i, direction: Vector2i, group_size: int) -> Array[Vector2i]:
+    var fits := func(front: Vector2i) -> bool:
+        return world.bridge_line_valid(front, direction, group_size)
+    return _search(start_front, goal_front, fits)
+
 # The shared BFS. `can_stand(cell)` says whether the thing being planned (one
 # cell, or a whole group centered on that anchor) may occupy `cell`.
 func _search(start: Vector2i, goal: Vector2i, can_stand: Callable) -> Array[Vector2i]:
@@ -104,7 +116,7 @@ func _search(start: Vector2i, goal: Vector2i, can_stand: Callable) -> Array[Vect
     return no_path
 
 func _is_free(cell: Vector2i) -> bool:
-    return world.in_bounds(cell) and not world.is_blocked(cell)
+    return world.is_free(cell)
 
 # Walks backward from the goal to the start, then reverses.
 # The start cell itself is not included.
