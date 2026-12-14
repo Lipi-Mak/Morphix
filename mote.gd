@@ -19,6 +19,10 @@ var current_state: MoteState = MoteState.IDLE
 # Pixel position this Mote is gliding toward while MOVING.
 var target_position := Vector2.ZERO
 
+# Seconds still to wait before this Mote starts its current glide. The Swarm sets
+# a small, deterministic delay per Mote so the group does not start in lockstep.
+var start_delay_left := 0.0
+
 # Kept for the Swarm so it can be handed to the Mote once at spawn time.
 var world: Node2D
 
@@ -33,23 +37,30 @@ func _ready() -> void:
 func place_at(cell_center: Vector2) -> void:
     position = cell_center
     target_position = cell_center
+    start_delay_left = 0.0
     _set_state(MoteState.IDLE)
 
-# Starts gliding to a cell center. The Swarm has already checked the move is
-# legal, so no validation happens here.
-func begin_move_to(cell_center: Vector2) -> void:
+# Starts gliding to a cell center, after waiting `start_delay` seconds. The
+# Swarm has already checked the move is legal, so no validation happens here.
+# The Mote counts as MOVING from the moment it is told to go.
+func begin_move_to(cell_center: Vector2, start_delay: float = 0.0) -> void:
     target_position = cell_center
+    start_delay_left = start_delay
     _set_state(MoteState.MOVING)
 
 # Slides toward the target at `speed` pixels per second. move_toward never
 # overshoots, so the Mote lands exactly on the cell center.
 # Returns true once it is on the target.
 func step_move(delta: float) -> bool:
+    if start_delay_left > 0.0:
+        start_delay_left -= delta
+        return position == target_position
     position = position.move_toward(target_position, speed * delta)
     return position == target_position
 
 # Called by the Swarm when the group has stopped.
 func finish_move() -> void:
+    start_delay_left = 0.0
     _set_state(MoteState.IDLE)
 
 func _set_state(new_state: MoteState) -> void:

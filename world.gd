@@ -35,20 +35,49 @@ func in_bounds(cell: Vector2i) -> bool:
 func is_blocked(cell: Vector2i) -> bool:
     return cell in blocked_cells
 
-# True if a formation (an anchor cell plus offsets) fits with its anchor at
-# `anchor`: every cell in bounds, not blocked, and no two Motes in the same cell.
-# Used by both the swarm's manual movement and the group path planner, so the
-# two always agree on what "fits" means.
-func formation_fits(anchor: Vector2i, offsets: Array[Vector2i]) -> bool:
-    var seen := {}
-    for offset in offsets:
-        var cell := anchor + offset
-        if not in_bounds(cell) or is_blocked(cell):
-            return false
-        if seen.has(cell):
-            return false
-        seen[cell] = true
-    return true
+# The four single-cell steps, in a fixed order so results are deterministic.
+const NEIGHBOR_STEPS: Array[Vector2i] = [
+    Vector2i.UP,
+    Vector2i.DOWN,
+    Vector2i.LEFT,
+    Vector2i.RIGHT
+]
+
+# True if a Mote may stand on the cell: inside the grid and not an obstacle.
+func is_free(cell: Vector2i) -> bool:
+    return in_bounds(cell) and not is_blocked(cell)
+
+# The free cells a group centered on `center` can spread over: every free cell
+# within `radius` steps of the center, counting steps THROUGH free cells only.
+# A cell on the far side of a wall is therefore not "near", even if it is close
+# in a straight line. The center comes first; empty if the center is not free.
+func cells_near(center: Vector2i, radius: int) -> Array[Vector2i]:
+    var found: Array[Vector2i] = []
+    if not is_free(center):
+        return found
+
+    var steps := {center: 0}
+    found.append(center)
+    var head := 0
+    while head < found.size():
+        var cell := found[head]
+        head += 1
+        if steps[cell] == radius:
+            continue
+        for step in NEIGHBOR_STEPS:
+            var neighbor := cell + step
+            if steps.has(neighbor) or not is_free(neighbor):
+                continue
+            steps[neighbor] = steps[cell] + 1
+            found.append(neighbor)
+    return found
+
+# True if a group of `count` Motes can be centered on `anchor`: the center is
+# free and enough free cells are near it for every Mote to have its own cell.
+# Used by the swarm's moves and by the group path planner, so both agree on
+# what "fits" means.
+func cluster_fits(anchor: Vector2i, count: int, radius: int) -> bool:
+    return cells_near(anchor, radius).size() >= count
 
 # The robot can only start, or finish, on a cell it is allowed to occupy.
 func is_valid_start_cell() -> bool:

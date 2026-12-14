@@ -3,28 +3,100 @@ extends Node2D
 # The Swarm manager. It is the ONLY component that reads group input and decides
 # group movement. Each Mote just draws itself and glides where it is told.
 #
-# The group is a rigid formation: one anchor cell plus a list of offsets.
-# Mote i always sits at (anchor_cell + formation_offsets[i]). Moving the group
-# means moving the anchor, so the shape cannot change.
+# The swarm is a soft, flexible group, not a rigid shape. It has:
+#   - a group CENTER (`anchor_cell`) that follows a BFS route or the arrow keys,
+#   - one grid cell per Mote (`mote_cells`), all different.
+# Motes do not keep fixed offsets from the center. Every step the swarm decides,
+# as ONE decision, where each Mote should stand. Every legal arrangement is
+# given a score (see _arrangement_cost) that balances staying near the center,
+# keeping a comfortable gap between Motes, trailing the heading, keeping clear
+# of walls, and not moving more Motes than necessary. Several different shapes
+# (V, staggered, loose triangle, column...) can score equally well, so which one
+# appears depends on the Motes' current cells, the heading, the obstacles and
+# the free cells. The decision is deterministic: same situation, same result.
+#
+# Execution: every Mote has its own target cell, but the Motes glide with small,
+# deterministic start delays (see _start_delays), so they lead and trail one
+# another visually. The group decision is only committed once ALL Motes have
+# arrived, and the next decision waits for that.
 #
 # Control modes:
-#   - Manual: hold an arrow key and the whole group walks cell by cell.
-#   - Autonomous: press Space and the swarm plans a BFS route for the anchor
-#     (only through anchor positions where the WHOLE formation fits) and follows it.
+#   - Manual: hold an arrow key and the group's center walks cell by cell.
+#   - Autonomous: press Space and the swarm plans a BFS route for the center
+#     (through places where the whole group can spread out) and follows it.
 
 const MOTE_SCENE := preload("res://mote.tscn")
 const Pathfinder := preload("res://pathfinder.gd")
 
-# Faint line joining neighboring Motes so the group reads as one object.
+# Faint line joining Motes that are close together, so the group reads as one.
 const LINK_COLOR := Color(0.35, 0.88, 1.0, 0.35)
 const LINK_WIDTH := 6.0
 
 # Planned group route: violet, distinct from cyan, yellow and green.
 const ROUTE_COLOR := Color(0.65, 0.55, 0.98, 0.8)
 
-# Shape of the formation, as (column, row) offsets from the anchor.
-# Default: a horizontal line of three. The number of offsets is the number of Motes.
-@export var formation_offsets: Array[Vector2i] = [
+# Two Motes count as linked (and get a faint line) when they are at most this
+# many cells apart (rows + columns). The group must always stay linked together,
+# directly or through the other Motes, so it can never fall apart.
+const LINK_DISTANCE := 2
+
+# ---- Scoring weights (lower total score = better arrangement) ----
+# Pull toward the group center, per Mote, times squared distance in cells.
+const CENTER_WEIGHT := 1
+# Comfortable gap between two Motes, in cells (rows + columns). Gap 1 is a tight
+# clump, gap 2 is "one cell of breathing room" (diagonal, or a cell between).
+const IDEAL_GAP := 2
+# Penalty per pair, times (gap - IDEAL_GAP) squared.
+const SPACING_WEIGHT := 2
+# Penalty per cell a Mote stands AHEAD of the center along the heading, so the
+# group trails its leader instead of overtaking it.
+const AHEAD_WEIGHT := 2
+# Penalty per blocked or edge neighbor of a Mote's cell. Motes spread out in open
+# space and only squeeze against walls when there is no room.
+const WALL_WEIGHT := 1
+# Penalty when no Mote stands on the center cell itself. It keeps one Mote
+# "leading" on the center, so the swarm visibly arrives on the goal cell.
+const LEADER_WEIGHT := 8
+# Cost of moving one Mote WHILE THE CENTER IS TRAVELLING. A Mote only moves when
+# that improves the score by more than this, so followers may lag a step and
+# the shape changes as the group moves. Settling at rest ignores this cost.
+const MOVE_COST := 4
+
+# What one Mote may do in one step: stay, or move one cell in a cardinal
+# direction. Fixed order keeps the search deterministic. One-cell steps also mean
+# a Mote can never glide across a blocked cell.
+const MOTE_STEPS: Array[Vector2i] = [
+    Vector2i.ZERO,
+    Vector2i.UP,
+    Vector2i.DOWN,
+    Vector2i.LEFT,
+    Vector2i.RIGHT
+]
+
+# If the swarm tries this many times in a row to close up so it can advance and
+# still cannot, it gives up (STALLED) instead of shuffling forever.
+const MAX_REGROUP_STEPS := 12
+
+# How far (in steps through free cells) a Mote may be from the group center.
+# Larger = looser, more varied arrangements. Smaller = tighter cluster.
+@export var cohesion_radius := 3
+
+# Motes start their glide one after another, front-most first, this many seconds
+# apart. The leader goes first and the others ripple behind, so the group
+# stretches and compresses as it moves. 0 = everyone starts together.
+@export var stagger_delay := 0.05
+
+# Gliding is sped up by this factor to offset the waiting added by the stagger.
+# Measured: one cell step while holding a key takes about 15 physics frames,
+# versus 12 with a synchronized glide. Raise this (or lower stagger_delay) to go
+# faster; lower it for a slower, softer glide.
+@export var glide_speed_scale := 1.6
+
+# Where the Motes stand at the start and after R, as offsets from World.start_cell.
+# Used ONLY for that starting arrangement. They are not a formation: once the
+# swarm moves, the Motes are free to take other cells. The number of offsets is
+# the number of Motes.
+@export var spawn_offsets: Array[Vector2i] = [
     Vector2i(-1, 0),
     Vector2i(0, 0),
     Vector2i(1, 0)
@@ -36,23 +108,37 @@ var motes: Array[Node2D] = []
 # swarm reasons about; the Mote's pixel position only follows it.
 var mote_cells: Array[Vector2i] = []
 
+# Group center. During a glide, `pending_*` hold where everyone is heading;
+# they become the real values once ALL Motes have arrived.
 var anchor_cell := Vector2i.ZERO
-
-# True while the whole group is gliding to the next anchor cell.
-var moving := false
 var pending_anchor := Vector2i.ZERO
+var pending_cells: Array[Vector2i] = []
+
+# Direction the group last moved (or tried to move). The preferred cells trail
+# behind it, so the swarm looks like it is following a leader.
+var heading := Vector2i.RIGHT
+
+# True while the Motes are gliding to their next cells.
+var moving := false
+
+# True once the Motes have closed up around the anchor and nothing more would
+# improve. Avoids re-checking every frame while the swarm is at rest.
+var settled := true
+
+var regroup_steps := 0
 
 # Autonomous navigation status. Separate from `moving` (which only describes
 # the glide) so the IDLE/MOVING colors keep their meaning.
 enum NavStatus {
     NONE,          # nothing planned; manual control
     FOLLOWING,     # walking a group BFS route; arrow keys are ignored
-    GOAL_REACHED,  # the last route finished with the anchor on the goal
-    NO_PATH        # the last plan found no route for the whole formation
+    GOAL_REACHED,  # the route finished with the center on the goal and the swarm settled
+    NO_PATH,       # the last plan found no route for the group
+    STALLED        # the route could not continue (the group could not keep up)
 }
 var nav_status: NavStatus = NavStatus.NONE
 
-# The group route, as ANCHOR cells. `route` holds the anchors still to visit
+# The group route, as CENTER cells. `route` holds the centers still to visit
 # AFTER `route_start`; `route_index` is the next one. route_start is kept so the
 # whole route can be drawn.
 var route: Array[Vector2i] = []
@@ -70,32 +156,38 @@ var pathfinder
 func _ready() -> void:
     pathfinder = Pathfinder.new(world)
 
-    if not can_place_formation_at(world.start_cell):
-        push_warning("Swarm: the formation does not fit at start_cell %s (out of bounds, blocked or overlapping)." % world.start_cell)
+    if spawn_offsets.size() > 4:
+        push_warning("Swarm: the arrangement search tries every combination and is meant for 4 Motes or fewer.")
 
-    for offset in formation_offsets:
+    for offset in spawn_offsets:
         var mote: Node2D = MOTE_SCENE.instantiate()
         mote.setup(world)
+        mote.speed *= glide_speed_scale
         add_child(mote)
         motes.append(mote)
         mote_cells.append(Vector2i.ZERO)
 
+    if not _spawn_is_valid():
+        push_warning("Swarm: spawn_offsets do not give every Mote its own free cell near start_cell %s." % world.start_cell)
+
     reset_formation()
 
-# ---------- Formation geometry and validation ----------
+# The starting arrangement must be all-different free cells inside the start
+# center's cohesion region.
+func _spawn_is_valid() -> bool:
+    var region: Array[Vector2i] = world.cells_near(world.start_cell, cohesion_radius)
+    var seen := {}
+    for cell in _spawn_cells():
+        if not region.has(cell) or seen.has(cell):
+            return false
+        seen[cell] = true
+    return true
 
-# The cells the formation would occupy if its anchor were at `anchor`.
-func formation_cells_at(anchor: Vector2i) -> Array[Vector2i]:
+func _spawn_cells() -> Array[Vector2i]:
     var cells: Array[Vector2i] = []
-    for offset in formation_offsets:
-        cells.append(anchor + offset)
+    for offset in spawn_offsets:
+        cells.append(world.start_cell + offset)
     return cells
-
-# True only if EVERY Mote would have a legal cell: inside the grid, not
-# blocked, and not shared with another Mote. One bad cell rejects the whole
-# group. The rule lives in World so the planner uses exactly the same one.
-func can_place_formation_at(anchor: Vector2i) -> bool:
-    return world.formation_fits(anchor, formation_offsets)
 
 # ---------- Per-frame control ----------
 
@@ -117,21 +209,28 @@ func _physics_process(delta: float) -> void:
     if moving:
         queue_redraw()
 
-# Puts the whole formation back at its starting arrangement, IDLE, with no
-# move pending. It also cancels group navigation and clears the route.
+# Puts the swarm back at its starting arrangement, IDLE, with no move pending.
+# It also cancels group navigation and clears the route.
 # Works even if a move is in progress.
 func reset_formation() -> void:
     moving = false
     anchor_cell = world.start_cell
     pending_anchor = anchor_cell
-    mote_cells = formation_cells_at(anchor_cell)
+    heading = Vector2i.RIGHT
+    mote_cells = _spawn_cells()
+    pending_cells = mote_cells.duplicate()
     for i in motes.size():
         motes[i].place_at(world.cell_to_world(mote_cells[i]))
+    # The start arrangement is the intended look, so don't reshuffle it until
+    # the swarm actually moves.
+    settled = true
+    regroup_steps = 0
+    navigate_requested = false
     _clear_route()
     queue_redraw()
 
-# Advances every Mote toward its target. The group finishes together: the
-# anchor and logical cells are only updated once ALL Motes have arrived.
+# Advances every gliding Mote toward its target. The group finishes together:
+# the anchor and cells are only committed once ALL Motes have arrived.
 func _advance_move(delta: float) -> void:
     var all_arrived := true
     for mote in motes:
@@ -142,57 +241,303 @@ func _advance_move(delta: float) -> void:
         return
 
     anchor_cell = pending_anchor
-    mote_cells = formation_cells_at(anchor_cell)
+    mote_cells = pending_cells.duplicate()
     moving = false
+    settled = false
 
     # Decide the next step right now. If a key is held or the route continues,
-    # the group keeps gliding with no pause and no color flicker; otherwise
+    # Motes that keep moving glide on with no pause or color flicker; otherwise
     # everyone goes IDLE together.
     if not _choose_next_move():
         for mote in motes:
             mote.finish_move()
     queue_redraw()
 
-# Called whenever the group is exactly on a cell boundary and may begin a move.
-# Returns true if a move was started.
+# Called whenever every Mote is exactly on a cell center. Decides the group's
+# next step and returns true if any Mote started to glide.
 func _choose_next_move() -> bool:
     if navigate_requested:
         navigate_requested = false
         _plan_route()
 
+    # 1. Where would the group like its center to go next?
+    var wants_advance := false
+    var desired := anchor_cell
+    var step_heading := heading
+
     if nav_status == NavStatus.FOLLOWING:
-        return _follow_route_step()
-    return _manual_step()
+        if route_index < route.size():
+            desired = route[route_index]
+            step_heading = desired - anchor_cell
+            wants_advance = true
+    else:
+        var direction := _read_direction()
+        if direction != Vector2i.ZERO:
+            desired = anchor_cell + direction
+            step_heading = direction
+            wants_advance = true
 
-# Starts the move of every Mote to the formation at `next_anchor`, all at the
-# same time. All-or-nothing: if any Mote's target is invalid, nobody moves and
-# no state changes (silent, no error).
-func _start_move_to(next_anchor: Vector2i) -> bool:
-    if not can_place_formation_at(next_anchor):
-        return false
+    # 2. Try to advance the center. This only succeeds if EVERY Mote gets a
+    #    valid, unique cell near the new center. Otherwise nobody moves for it.
+    if wants_advance:
+        var arrangement := _best_arrangement(desired, step_heading, MOVE_COST, true)
+        if not arrangement.is_empty():
+            if nav_status != NavStatus.FOLLOWING and nav_status != NavStatus.NONE:
+                _clear_route()   # manual driving makes an old route/status out of date
+                queue_redraw()
+            regroup_steps = 0
+            if nav_status == NavStatus.FOLLOWING:
+                route_index += 1
+            return _begin_step(desired, step_heading, arrangement)
 
-    pending_anchor = next_anchor
-    var targets := formation_cells_at(next_anchor)
+        # Could not advance (blocked, out of bounds, too cramped, or Motes too
+        # spread out). Face that way, then close up around the current center.
+        if step_heading != heading:
+            heading = step_heading
+            settled = false
+
+    # 3. Settle: move Motes toward their preferred cells around the current
+    #    center. This is also how a lagging swarm catches up before advancing.
+    if not settled:
+        # Settling is free of movement cost. It only moves a Mote when that
+        # strictly improves the score, so it ends as soon as nothing improves.
+        var arrangement := _best_arrangement(anchor_cell, heading, 0)
+        if not arrangement.is_empty() and arrangement != mote_cells:
+            if wants_advance:
+                regroup_steps += 1
+                if regroup_steps > MAX_REGROUP_STEPS:
+                    _stall()
+                    return false
+            return _begin_step(anchor_cell, heading, arrangement)
+        settled = true
+
+    # 4. Nothing to do. If a route was being followed, say how it ended.
+    if nav_status == NavStatus.FOLLOWING:
+        if wants_advance:
+            _stall()
+        else:
+            nav_status = NavStatus.GOAL_REACHED
+            print("Swarm BFS: GOAL REACHED, center at %s, Motes at %s." % [anchor_cell, mote_cells])
+    return false
+
+# Starts everyone gliding to `new_cells` (centered on `new_anchor`) at the same
+# time. Motes whose cell does not change simply stay put. If nobody needs to
+# move, the new state is committed immediately.
+func _begin_step(new_anchor: Vector2i, new_heading: Vector2i, new_cells: Array[Vector2i]) -> bool:
+    pending_anchor = new_anchor
+    pending_cells = new_cells.duplicate()
+    heading = new_heading
+
+    var delays := _start_delays(new_cells, new_heading)
+    var any_moves := false
     for i in motes.size():
-        motes[i].begin_move_to(world.cell_to_world(targets[i]))
-    moving = true
-    return true
+        if new_cells[i] != mote_cells[i]:
+            motes[i].begin_move_to(world.cell_to_world(new_cells[i]), delays[i])
+            any_moves = true
+        else:
+            motes[i].finish_move()
+
+    if any_moves:
+        moving = true
+        return true
+
+    anchor_cell = new_anchor
+    settled = false
+    return false
+
+# ---------- Timing of the glide ----------
+
+# How long each Mote waits before it starts gliding (same order as `motes`).
+# Moving Motes are ranked by how far forward their TARGET cell is along the
+# heading, front-most first, and the Mote of rank r waits r * stagger_delay.
+# Ties are broken by Mote order, so the result is always the same.
+#
+# Safety rule: if Mote A is heading into the cell Mote B is leaving, A must not
+# start before B. All Motes glide at the same speed, so A then never catches up
+# with B and the two can never overlap. Motes whose cells and targets do not
+# touch stay at least one cell (48 px) apart no matter how they are timed.
+func _start_delays(new_cells: Array[Vector2i], new_heading: Vector2i) -> Array[float]:
+    var delays: Array[float] = []
+    var movers: Array[int] = []
+    for i in motes.size():
+        delays.append(0.0)
+        if new_cells[i] != mote_cells[i]:
+            movers.append(i)
+
+    movers.sort_custom(func(a: int, b: int) -> bool:
+        var forward_a := new_cells[a].x * new_heading.x + new_cells[a].y * new_heading.y
+        var forward_b := new_cells[b].x * new_heading.x + new_cells[b].y * new_heading.y
+        if forward_a != forward_b:
+            return forward_a > forward_b
+        return a < b)
+
+    for rank in movers.size():
+        delays[movers[rank]] = rank * stagger_delay
+
+    # Enter-after-leave rule, repeated until nothing changes (chains of Motes).
+    var changed := true
+    var passes := 0
+    while changed and passes <= movers.size():
+        changed = false
+        passes += 1
+        for a in movers:
+            for b in movers:
+                if a != b and new_cells[a] == mote_cells[b] and delays[a] < delays[b]:
+                    delays[a] = delays[b]
+                    changed = true
+
+    return delays
+
+# ---------- Choosing cells for the Motes ----------
+
+# The best arrangement of the Motes for a group centered on `center`, or an
+# empty array if there is none. The result lists one cell per Mote (same order
+# as `motes`), each at most one step from where that Mote is now.
+#
+# Every combination of "stay or step one cell" for all Motes is checked. An
+# arrangement is LEGAL if: each cell is inside the center's cohesion region
+# (free cells within cohesion_radius steps), no two Motes share a cell, no two
+# Motes swap places (they would glide through each other), and the Motes stay
+# linked as one group. The legal arrangement with the lowest score wins.
+#
+# `move_cost` is what each moving Mote adds to the score. While the center is
+# travelling it is MOVE_COST, so a follower may lag a step instead of moving
+# every single time (this is what makes the shape change while moving). When the
+# swarm settles (stopped, or catching up) the caller passes 0: moving is free,
+# so lagging Motes always close up. A tie never causes a move.
+#
+# `must_move` is true when the center is advancing: at least one Mote has to
+# glide, so the center never runs ahead of the visible swarm. The cheapest
+# mover is chosen, which is usually the leader stepping forward while the
+# followers lag a step.
+func _best_arrangement(center: Vector2i, step_heading: Vector2i, move_cost: int = MOVE_COST, must_move: bool = false) -> Array[Vector2i]:
+    var result: Array[Vector2i] = []
+    if not world.cluster_fits(center, motes.size(), cohesion_radius):
+        return result
+
+    # The cells the swarm may use, each with its number of wall contacts.
+    var region := {}
+    for cell in world.cells_near(center, cohesion_radius):
+        region[cell] = _wall_contacts(cell)
+
+    # What each Mote may do: stay or step, as long as it ends up in the region.
+    var options: Array = []
+    for i in motes.size():
+        var cell_options: Array[Vector2i] = []
+        for step in MOTE_STEPS:
+            var cell := mote_cells[i] + step
+            if region.has(cell):
+                cell_options.append(cell)
+        if cell_options.is_empty():
+            return result    # this Mote cannot get anywhere near the center
+        options.append(cell_options)
+
+    var context := {"center": center, "heading": step_heading, "region": region, "move_cost": move_cost, "must_move": must_move}
+    var best := {"score": 1 << 30, "movers": 1 << 30, "cells": result}
+    var chosen: Array[Vector2i] = []
+    _search_arrangements(0, options, chosen, context, best)
+
+    result.assign(best["cells"])
+    return result
+
+# Tries every combination (depth-first), skipping repeated cells.
+func _search_arrangements(i: int, options: Array, chosen: Array[Vector2i], context: Dictionary, best: Dictionary) -> void:
+    if i == options.size():
+        _consider_arrangement(chosen, context, best)
+        return
+
+    for cell in options[i]:
+        if chosen.has(cell):
+            continue
+        chosen.append(cell)
+        _search_arrangements(i + 1, options, chosen, context, best)
+        chosen.pop_back()
+
+func _consider_arrangement(cells: Array[Vector2i], context: Dictionary, best: Dictionary) -> void:
+    # Two Motes exchanging cells would glide through each other.
+    for i in cells.size():
+        for j in range(i + 1, cells.size()):
+            if cells[i] == mote_cells[j] and cells[j] == mote_cells[i] and cells[i] != mote_cells[i]:
+                return
+
+    if not _is_linked(cells):
+        return
+
+    var movers := 0
+    for i in cells.size():
+        if cells[i] != mote_cells[i]:
+            movers += 1
+
+    if movers == 0 and context["must_move"]:
+        return
+
+    var score := _arrangement_cost(cells, context) + int(context["move_cost"]) * movers
+
+    # Strictly better score wins; at an equal score fewer movers wins; otherwise
+    # the combination found first is kept (the search order is fixed).
+    if score < best["score"] or (score == best["score"] and movers < best["movers"]):
+        best["score"] = score
+        best["movers"] = movers
+        best["cells"] = cells.duplicate()
+
+# How good an arrangement is, ignoring how far the Motes have to move to get
+# there. Lower is better. Terms (weights are the constants at the top):
+#   - center: each Mote's squared distance from the group center,
+#   - spacing: each pair's gap should be about IDEAL_GAP cells,
+#   - heading: Motes should not stand ahead of the center,
+#   - walls: Motes prefer cells that do not touch walls or the grid edge,
+#   - leader: one Mote should stand on the center cell.
+# A V, a staggered group and a loose triangle can all score the same, which is
+# what lets the swarm take different shapes in different situations.
+func _arrangement_cost(cells: Array[Vector2i], context: Dictionary) -> int:
+    var center: Vector2i = context["center"]
+    var step_heading: Vector2i = context["heading"]
+    var region: Dictionary = context["region"]
+    var cost := 0
+
+    for cell in cells:
+        var offset := cell - center
+        cost += CENTER_WEIGHT * offset.length_squared()
+        cost += AHEAD_WEIGHT * max(0, offset.x * step_heading.x + offset.y * step_heading.y)
+        cost += WALL_WEIGHT * region[cell]
+
+    for i in cells.size():
+        for j in range(i + 1, cells.size()):
+            var gap := _cell_gap(cells[i], cells[j]) - IDEAL_GAP
+            cost += SPACING_WEIGHT * gap * gap
+
+    if not cells.has(center):
+        cost += LEADER_WEIGHT
+
+    return cost
+
+# Distance between two cells counted in rows + columns.
+func _cell_gap(a: Vector2i, b: Vector2i) -> int:
+    var d := a - b
+    return abs(d.x) + abs(d.y)
+
+# True if the Motes form ONE group: every Mote can reach every other through a
+# chain of linked Motes (each link at most LINK_DISTANCE cells long).
+func _is_linked(cells: Array[Vector2i]) -> bool:
+    var reached := [0]
+    var head := 0
+    while head < reached.size():
+        var current: int = reached[head]
+        head += 1
+        for other in cells.size():
+            if not reached.has(other) and _cell_gap(cells[current], cells[other]) <= LINK_DISTANCE:
+                reached.append(other)
+    return reached.size() == cells.size()
+
+# How many of a cell's four neighbors are blocked or outside the grid.
+func _wall_contacts(cell: Vector2i) -> int:
+    var contacts := 0
+    for step in world.NEIGHBOR_STEPS:
+        if not world.is_free(cell + step):
+            contacts += 1
+    return contacts
 
 # ---------- Manual control ----------
-
-# One group step in the held arrow-key direction, if the whole formation fits.
-func _manual_step() -> bool:
-    var direction := _read_direction()
-    if direction == Vector2i.ZERO:
-        return false
-    if not _start_move_to(anchor_cell + direction):
-        return false
-
-    # Manual driving makes any old route or status out of date.
-    if nav_status != NavStatus.NONE:
-        _clear_route()
-        queue_redraw()
-    return true
 
 # Returns exactly one cardinal direction, or (0, 0) for no input.
 # Keys are checked in a fixed priority order (up, down, left, right) and the
@@ -212,80 +557,61 @@ func _read_direction() -> Vector2i:
 
 # ---------- Autonomous group navigation ----------
 
-# Plans a BFS route of anchor cells from the current anchor to World.goal_cell.
-# Only anchor positions where the whole formation fits are explored.
+# Plans a BFS route of center cells from the current center to World.goal_cell.
+# Only centers where the whole group can spread out are explored.
 func _plan_route() -> void:
     route_start = anchor_cell
-    route = pathfinder.find_group_path(anchor_cell, world.goal_cell, formation_offsets)
+    route = pathfinder.find_group_path(anchor_cell, world.goal_cell, motes.size(), cohesion_radius)
     route_index = 0
+    regroup_steps = 0
 
     if not pathfinder.path_found:
         nav_status = NavStatus.NO_PATH
-        print("Swarm BFS: NO PATH from anchor %s to goal %s (%d anchor cells explored). Formation stays put." % [
+        print("Swarm BFS: NO PATH from center %s to goal %s (%d cells explored). The swarm stays put." % [
             anchor_cell, world.goal_cell, pathfinder.explored_count])
     elif route.is_empty():
         nav_status = NavStatus.GOAL_REACHED
-        print("Swarm BFS: GOAL REACHED, the anchor is already on the goal %s." % world.goal_cell)
+        print("Swarm BFS: GOAL REACHED, the center is already on the goal %s." % world.goal_cell)
     else:
         nav_status = NavStatus.FOLLOWING
-        print("Swarm BFS: route found, %d steps, %d anchor cells explored. Moving the whole formation." % [
+        print("Swarm BFS: route found, %d steps, %d cells explored. Moving the swarm." % [
             route.size(), pathfinder.explored_count])
 
     queue_redraw()
 
-# Moves the whole group to the next anchor on the route, or finishes if the
-# route is used up.
-func _follow_route_step() -> bool:
-    if route_index >= route.size():
-        nav_status = NavStatus.GOAL_REACHED
-        print("Swarm BFS: GOAL REACHED at anchor %s." % anchor_cell)
-        return false
-
-    if not _start_move_to(route[route_index]):
-        # Only possible if the world changed after planning.
-        nav_status = NavStatus.NO_PATH
-        print("Swarm BFS: route step %s no longer fits the formation. Navigation stopped." % route[route_index])
-        return false
-
-    route_index += 1
-    return true
+func _stall() -> void:
+    nav_status = NavStatus.STALLED
+    print("Swarm BFS: STALLED at center %s, the Motes could not keep up with the route. Navigation stopped." % anchor_cell)
 
 func _clear_route() -> void:
     route.clear()
     route_index = 0
     nav_status = NavStatus.NONE
-    navigate_requested = false
 
 # ---------- Drawing ----------
 
-# Draws a link between every pair of Motes that are neighbors in the formation
-# (one cell apart), then the planned group route. Drawn on the Swarm node, so
-# the Motes appear on top of it and the obstacles on top of both.
+# Draws faint links between Motes that are close together (within LINK_DISTANCE),
+# then the planned route. Drawn on the Swarm node, so the Motes appear
+# on top of it and the obstacles on top of both. The links only show which Motes
+# belong together. They do not imply a fixed shape.
 func _draw() -> void:
     for i in motes.size():
         for j in range(i + 1, motes.size()):
-            var gap := formation_offsets[i] - formation_offsets[j]
-            if abs(gap.x) + abs(gap.y) == 1:
+            if _cell_gap(mote_cells[i], mote_cells[j]) <= LINK_DISTANCE:
                 draw_line(motes[i].position, motes[j].position, LINK_COLOR, LINK_WIDTH, true)
 
     _draw_route()
 
-# The line follows the ANCHOR, because the whole rigid formation travels along
-# it. The outlines at the end show every cell the group will occupy at the goal,
-# so the plan reads as "the group goes here", not "one Mote goes here".
+# The line follows the group CENTER, because the whole swarm travels along it.
+# Only the route is drawn: no goal circle or radius ring.
 func _draw_route() -> void:
     if route.is_empty():
         return
 
     var points := PackedVector2Array([world.cell_to_world(route_start)])
-    for anchor in route:
-        points.append(world.cell_to_world(anchor))
+    for center in route:
+        points.append(world.cell_to_world(center))
 
     draw_polyline(points, ROUTE_COLOR, 4.0, true)
     for point in points:
         draw_circle(point, 4.0, ROUTE_COLOR)
-
-    var size: float = world.cell_size
-    for cell in formation_cells_at(route[-1]):
-        var rect := Rect2(Vector2(cell) * size, Vector2(size, size)).grow(-3.0)
-        draw_rect(rect, ROUTE_COLOR, false, 2.0)

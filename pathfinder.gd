@@ -9,13 +9,15 @@ extends RefCounted
 # Usage:
 #   var pathfinder = Pathfinder.new(world)
 #   var path = pathfinder.find_path(start_cell, goal_cell)             # one cell
-#   var route = pathfinder.find_group_path(start, goal, offsets)       # a formation
+#   var route = pathfinder.find_group_path(start, goal, size, radius)  # a group
 #   if pathfinder.path_found: ...
 #
-# Group planning: the formation is rigid, so it is planned as ONE point, the
-# anchor cell. An anchor position is only walkable if the WHOLE formation fits
-# there (World.formation_fits). Searching anchors this way means the plan can
-# never squeeze the group through a gap that only some Motes could pass.
+# Group planning: the group is planned as ONE point, its center (the anchor).
+# An anchor position is only walkable if the whole group can spread out around
+# it (World.cluster_fits): the anchor is free and at least `size` free cells lie
+# within `radius` steps. The plan therefore never sends the group somewhere too
+# cramped for every Mote to have its own cell, but it does not force any
+# particular shape.
 #
 # Result convention:
 #   - path_found == true  and path not empty -> path = cells AFTER the start,
@@ -47,16 +49,17 @@ func _init(p_world: Node2D) -> void:
 func find_path(start: Vector2i, goal: Vector2i) -> Array[Vector2i]:
     return _search(start, goal, _is_free)
 
-# BFS for a rigid formation. `start_anchor` and `goal_anchor` are anchor cells
-# and `offsets` is the formation shape. Returns the anchor cells AFTER the
-# start, in order, ending at goal_anchor. Same result convention as find_path.
-func find_group_path(start_anchor: Vector2i, goal_anchor: Vector2i, offsets: Array[Vector2i]) -> Array[Vector2i]:
+# BFS for a group of `group_size` Motes that stay within `cohesion_radius` steps
+# of their center. `start_anchor` and `goal_anchor` are center cells. Returns the
+# anchor cells AFTER the start, in order, ending at goal_anchor. Same result
+# convention as find_path.
+func find_group_path(start_anchor: Vector2i, goal_anchor: Vector2i, group_size: int, cohesion_radius: int) -> Array[Vector2i]:
     var fits := func(anchor: Vector2i) -> bool:
-        return world.formation_fits(anchor, offsets)
+        return world.cluster_fits(anchor, group_size, cohesion_radius)
     return _search(start_anchor, goal_anchor, fits)
 
 # The shared BFS. `can_stand(cell)` says whether the thing being planned (one
-# cell, or a whole formation at that anchor) may occupy `cell`.
+# cell, or a whole group centered on that anchor) may occupy `cell`.
 func _search(start: Vector2i, goal: Vector2i, can_stand: Callable) -> Array[Vector2i]:
     path_found = false
     explored_count = 0

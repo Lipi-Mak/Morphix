@@ -13,40 +13,43 @@ Morphix is focused on:
 - Failure recovery and measurable experiments
 - Keeping the system visual, understandable and student-sized
 
-## Where the project is now (end of Phase 6)
+## Where the project is now (end of Phase 7, complete)
 
-Implemented and visually tested:
+Phase 7 is complete and visually tested. Implemented:
 
-- 24 x 13 grid, 48 px cells, `world.gd` as the single source of truth (grid size, blocked cells, start cell (5, 6), goal cell (20, 6), cell helpers, `formation_fits`)
+- 24 x 13 grid, 48 px cells, `world.gd` as the single source of truth (grid size, blocked cells, start cell (5, 6), goal cell (20, 6), `is_free`, `cells_near`, `cluster_fits`)
 - Five obstacle cells at (10..14, 6)
 - A three-Mote swarm controlled through a swarm manager (`swarm.gd`)
-- Rigid formation movement: the Motes move as one horizontal line (offsets (-1,0), (0,0), (1,0) around an anchor cell)
-- Formation-aware path validation: before every move, and for every cell the planner explores, ALL Motes' cells must be in bounds, not blocked and not overlapping. If any cell is invalid, nobody moves, so the group cannot split or partially enter an obstacle
+- Flexible soft-swarm behavior: there are no fixed formation offsets. The swarm has a group center (the anchor) and one cell per Mote. The Motes can form loose V shapes, staggered groups, triangles or compact clusters, and compress around obstacles. The old line of three Motes exists only as the starting arrangement and after R (`spawn_offsets`)
+- Deterministic candidate scoring: each step the swarm tries every combination of "stay or step one cell" for all Motes and picks the legal one with the lowest score. The score balances distance from the center, a comfortable gap between Motes, trailing the heading, keeping off walls, one Mote standing on the center, and a cost for moving (only while travelling). Ties are broken by fewer movers, then a fixed order. No randomness
+- Cohesion and connectivity rules: every Mote must stay within `cohesion_radius` (default 3) steps of the center through free cells, and the Motes must stay linked as one group (each within 2 cells of another)
+- Safety rules: unique cells, never blocked or out of bounds, no two Motes swapping places, one cell per Mote per step. If no legal arrangement exists, the center does not advance
+- Staggered movement: Motes start their glide one after another, front-most first (`stagger_delay`, default 0.05 s), with a faster glide (`glide_speed_scale`, default 1.6). A Mote entering a cell never starts before the Mote leaving it, so Motes never overlap. The logical cells are committed only when every Mote has arrived
 - Continuous held-key manual movement of the whole group, with fixed key priority (up, down, left, right) and no diagonals
-- Group-aware BFS (`pathfinder.gd`, `find_group_path`): plans the anchor through positions where the whole formation fits. Deterministic neighbor order, exposes `path_found` and `explored_count`
-- Space plans and follows the group route; all Motes move together
-- Manual movement is disabled (arrow keys ignored) during autonomous navigation
-- Group route visualization: violet line along the anchor path, with outlines of the formation's cells at the goal
-- No-path handling: the formation stays put and NO PATH is printed
-- Group goal completion: the group stops centered at the goal and GOAL REACHED is printed
-- R resets the whole formation, cancels navigation and clears the route
+- Group-aware BFS (`pathfinder.gd`, `find_group_path`): plans the group center through places where the whole group can spread out. Deterministic neighbor order, exposes `path_found` and `explored_count`
+- Space plans and follows the group route. Arrow keys are ignored while following
+- Violet route visualization (line and dots along the center path). There is no goal circle or radius ring
+- No-path handling (the swarm stays put), STALLED handling (the group could not keep up), and goal completion (printed once the swarm has settled)
+- R resets the whole swarm, cancels navigation and clears the route
 - Start and goal markers
 
 Single-cell BFS (`find_path`) still exists and shares the same BFS code.
 
-## Next phase: flexible formations
+## Next phase: autonomous strategy selection and reconfiguration
 
-The rigid line formation is only an intermediate foundation. Morphix should not permanently behave like Motes attached in a line. The next phase (Phase 7) is a flexible, cohesive swarm: Motes keep unique cells and stay close together, but their relative positions can change, compress or shift around obstacles, deterministically.
+The next phase (Phase 8) adds a deterministic decision layer: a finite-state controller and a strategy planner. When no route exists for the current flexible arrangement, the Motes should compare strategies (for example reorganize into a compact formation) and report failure clearly when none works. Bridge and support formations come after that.
 
-Not implemented yet: flexible formations, formation switching, bridge behavior, strategy selection between detour and bridge, failure recovery, dynamic obstacles, sensors/raycasts, metrics, results dashboard, A*, automated tests in the repo, scenarios.
+Not implemented yet: autonomous strategy selection, reconfiguration into named formations, bridge behavior, failure recovery, dynamic obstacles, sensors/raycasts, metrics, results dashboard, A*, automated tests in the repo, scenarios.
 
 ## Architecture notes
 
-- `swarm.gd` is the only component that reads group input and decides group movement. It owns the Motes, their cells, the formation offsets and the anchor cell. It moves every Mote at once and commits the new anchor only when all have arrived.
-- `mote.gd` only draws itself (IDLE cyan, MOVING yellow) and glides to a target position when told. It does not read input.
+- `swarm.gd` is the only component that reads group input and decides group movement. It owns the Motes, their cells, the group center and the navigation status. Group decisions are made as one decision, then executed with small staggered start delays.
+- `mote.gd` only draws itself (IDLE cyan, MOVING yellow) and glides to a target position when told, after an optional start delay. It does not read input.
 - `world.gd` owns the grid and obstacle information. `grid.gd` draws the grid, start and goal.
+- The brute-force arrangement search is meant for 3 to 4 Motes. A bigger swarm would need a smarter assignment method.
+- On a long straight run on open ground, a formed arrangement holds its shape and translates, by design (no unnecessary reshuffling). The stagger adds the visible motion there.
 - Motes still have a `CharacterBody2D` and colliders, as do obstacles. They are inactive because movement is decided by grid occupancy. Decide later whether to remove them.
-- Navigation messages (NO PATH, GOAL REACHED) are printed to the Output panel only. There is no on-screen status label yet.
+- Navigation messages (NO PATH, STALLED, GOAL REACHED) are printed to the Output panel only. There is no on-screen status label yet.
 - A route is planned once. If the world changes afterward, navigation stops and does not replan.
 
 ## Working rules
