@@ -36,11 +36,26 @@ const COLORS := {
 # A multi-cell circle is drawn this much smaller than its bounding box, so it fits
 # inside the cells of a 5 x 5 disk (which has no corner cells).
 const CIRCLE_FIT := 0.84
+# A dynamic obstacle that has just appeared or moved is outlined in this color for a
+# moment, so the change can be seen. Not used for anything else.
+const FLASH_COLOR := Color("#E8F4FF")
+const FLASH_SECONDS := 1.2
 # How strongly the footprint cells are tinted under a multi-cell shape.
 const TINT_ALPHA := 0.28
 
 # Which shape to draw. World sets it right after creating the obstacle.
 var shape: Shape = Shape.SQUARE
+
+# What the obstacle IS in the scenario ("shelf", "pillar", "rubble"...), for logs and
+# tests. It only helps people read the map, it never changes blocking.
+var role := ""
+
+# A ghost is not an obstacle: it is only the fading outline left where a dynamic
+# obstacle just disappeared. It has no collider, blocks nothing and removes itself.
+var ghost := false
+
+# Seconds of the change highlight still to show (0 = none).
+var _flash_left := 0.0
 
 # The cells this obstacle occupies, relative to its top-left cell (the node's
 # position). One cell for a single-cell obstacle.
@@ -62,12 +77,30 @@ func _ready() -> void:
     _fit_leftover_collider()
     if is_multi_cell():
         _outlines = _build_outlines()
+    set_process(false)
+    queue_redraw()
+
+# Outlines the obstacle for a moment: it has just appeared, moved or been removed.
+func flash() -> void:
+    _flash_left = FLASH_SECONDS
+    set_process(true)
+    queue_redraw()
+
+func _process(delta: float) -> void:
+    _flash_left = maxf(0.0, _flash_left - delta)
+    if _flash_left == 0.0:
+        set_process(false)
+        if ghost:
+            queue_free()
     queue_redraw()
 
 func is_multi_cell() -> bool:
     return footprint.size() > 1
 
 func _draw() -> void:
+    if ghost:
+        _draw_flash()
+        return
     var colors: Array = COLORS[shape]
     var fill: Color = colors[0]
     var border: Color = colors[1]
@@ -80,6 +113,7 @@ func _draw() -> void:
             var closed := outline.duplicate()
             closed.append(outline[0])
             draw_polyline(closed, border, maxf(1.5, cell_size / 24.0), true)
+        _draw_flash()
         return
 
     var scale := cell_size / DESIGN_CELL_SIZE
@@ -88,6 +122,8 @@ func _draw() -> void:
         var radius := cell_size / 2.0 - MARGIN_RATIO * cell_size
         draw_circle(center, radius, fill)
         draw_arc(center, radius, 0.0, TAU, 48, border, 2.0 * scale, true)
+        if _flash_left > 0.0:
+            draw_arc(center, radius + 3.0, 0.0, TAU, 48, Color(FLASH_COLOR, _flash_left / FLASH_SECONDS), 3.0, true)
         return
 
     var corners := _single_cell_corners()
@@ -95,6 +131,22 @@ func _draw() -> void:
     var outline := corners.duplicate()
     outline.append(corners[0])
     draw_polyline(outline, border, 2.0 * scale, true)
+    if _flash_left > 0.0:
+        for grown in Geometry2D.offset_polygon(corners, 3.0, Geometry2D.JOIN_ROUND):
+            var ring := grown.duplicate()
+            ring.append(grown[0])
+            draw_polyline(ring, Color(FLASH_COLOR, _flash_left / FLASH_SECONDS), 3.0, true)
+
+# The change highlight of a multi-cell obstacle: its outline, grown a little.
+func _draw_flash() -> void:
+    if _flash_left <= 0.0:
+        return
+    var color := Color(FLASH_COLOR, _flash_left / FLASH_SECONDS)
+    for outline in _outlines:
+        for grown in Geometry2D.offset_polygon(outline, 3.0, Geometry2D.JOIN_ROUND):
+            var ring := grown.duplicate()
+            ring.append(grown[0])
+            draw_polyline(ring, color, 3.0, true)
 
 # The corners of a single-cell shape, in pixels, always inside the cell margin.
 # Fixed numbers (designed on a 48 px cell), nothing random.
@@ -249,7 +301,7 @@ func _fit_leftover_collider() -> void:
     var body := get_node_or_null("CollisionBody")
     if body == null:
         return
-    if is_multi_cell():
+    if is_multi_cell() or ghost:
         remove_child(body)
         body.queue_free()
         return

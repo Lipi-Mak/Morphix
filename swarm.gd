@@ -51,6 +51,8 @@ const BRIDGE_COLOR := Color(1.0, 0.72, 0.25)
 const STATUS_COLOR := Color(0.74, 0.85, 0.95)
 const STATUS_GOOD_COLOR := Color(0.29, 0.87, 0.5)
 const STATUS_BAD_COLOR := Color(1.0, 0.45, 0.45)
+# REPLANNING is about the route, so it uses a pale violet next to the route color.
+const STATUS_REPLAN_COLOR := Color(0.82, 0.74, 1.0)
 
 # Two Motes count as linked (and get a faint line) when they are at most this
 # many cells apart (rows + columns). The group must always stay linked together,
@@ -143,6 +145,8 @@ const FLEXIBLE_MIN_OPEN := 6
 #   STALLED        could not continue; the arrangement is preserved
 #   SPAWN_FAILED   the requested number of Motes does not fit at the start (or is
 #                  outside the supported range); no Motes exist, all input ignored
+#   REPLANNING     a dynamic obstacle made the route invalid: the swarm has stopped
+#                  and is choosing a strategy again; all input ignored
 # R cancels every state and restores the starting swarm (and checks the spawn again).
 enum SwarmState {
     IDLE,
@@ -153,8 +157,12 @@ enum SwarmState {
     SUCCESS,
     NO_PATH,
     STALLED,
-    SPAWN_FAILED
+    SPAWN_FAILED,
+    REPLANNING
 }
+# How long REPLANNING lasts before the new strategy is chosen, in seconds, so the
+# invalidated route can be seen. A little longer than PLANNING_PAUSE.
+const REPLAN_PAUSE := 0.8
 
 # How long PLANNING lasts, in seconds, so the status can be read. The planner
 # itself is instant.
@@ -321,6 +329,38 @@ var spawn_problem := ""
 # as `motes`). Fixed when the bridge is planned.
 var bridge_assignment: Array[Vector2i] = []
 
+# ---- Mission clock, dynamic obstacles and replanning ----
+# A mission starts when Space starts planning and ends at SUCCESS, NO_PATH or STALLED
+# (or R). `mission_time` is its clock in seconds. Everything below is measured by the
+# swarm itself: nothing here is estimated.
+var mission_active := false
+var mission_time := 0.0
+# Committed one-cell steps of the group center during the mission.
+var mission_steps := 0
+# How many times the swarm stopped and chose a strategy again.
+var replan_count := 0
+# True once the route the mission started with became invalid.
+var route_invalidated := false
+# The strategy chosen by the most recent replan ("" if none, or if it ended in NO_PATH).
+var replacement_strategy := ""
+# One entry per replan: {index, time, changed, blocked_at, from_strategy, to_strategy,
+# outcome, old_route_remaining, new_route_length, explored}.
+var replan_log: Array[Dictionary] = []
+# While REPLANNING: the route that became invalid (drawn faded red) and the first
+# center on it that no longer works.
+var invalid_route: Array[Vector2i] = []
+var invalid_cell := Vector2i(-1, -1)
+var replan_time_left := 0.0
+# A dynamic obstacle changed since the swarm last looked at its route.
+var _layout_dirty := false
+var _changed_ids: Array = []
+var _replan_from_strategy := ""
+# The test key (T) was pressed and has not been used yet.
+var _test_key_queued := false
+var _test_key_was_down := false
+# The drawing layer above the obstacles (see _ready).
+var _overlay: Node2D
+
 @onready var world: Node2D = $"../World"
 
 func _ready() -> void:
@@ -340,9 +380,18 @@ func _ready() -> void:
 
     _place_labels()
 
+    # The invalidated route and its blocked-cell marker are drawn on a layer ABOVE the
+    # obstacles: the obstacle that blocked the route sits exactly on that cell and
+    # would otherwise cover the marker.
+    _overlay = Node2D.new()
+    _overlay.z_index = 10
+    _overlay.draw.connect(_draw_invalid_route)
+    add_child(_overlay)
+
     # A changed layout makes any plan and any Mote position suspect: start over
     # (this also checks again that the swarm fits at the start).
     world.layout_changed.connect(_on_layout_changed)
+    world.dynamic_changed.connect(_on_dynamic_changed)
 
     reset_formation()
 
@@ -462,10 +511,14 @@ func _physics_process(delta: float) -> void:
     if Input.is_action_just_pressed("navigate") and _accepts_input():
         navigate_requested = true
 
+    _update_mission_and_dynamics(delta)
+
     if moving:
         _advance_move(delta)
     elif state == SwarmState.PLANNING:
         _tick_planning(delta)
+    elif state == SwarmState.REPLANNING:
+        _tick_replanning(delta)
     else:
         _choose_next_move()
 
@@ -500,6 +553,8 @@ func reset_formation() -> void:
     bridge_assignment.clear()
     finishing_bridge = false
     _clear_route()
+    _reset_mission()
+    world.reset_dynamics()
 
     var spawn_cells := _plan_spawn()
     if spawn_problem != "":
@@ -533,6 +588,8 @@ func _advance_move(delta: float) -> void:
     if not all_arrived:
         return
 
+    if mission_active and pending_anchor != anchor_cell:
+        mission_steps += 1
     anchor_cell = pending_anchor
     mote_cells = pending_cells.duplicate()
     moving = false
@@ -551,6 +608,15 @@ func _advance_move(delta: float) -> void:
 func _choose_next_move() -> bool:
     if state == SwarmState.SPAWN_FAILED:
         return false
+
+    # A dynamic obstacle changed. Every Mote is on a cell center here, so this is the
+    # safe moment to look at the route. If it no longer works the swarm stays where it
+    # is and plans again.
+    if _layout_dirty:
+        _layout_dirty = false
+        if _plan_is_invalid():
+            _begin_replanning()
+            return false
 
     # A Space press starts planning, but only from a state that accepts input.
     if navigate_requested:
@@ -678,8 +744,12 @@ func _begin_step(new_anchor: Vector2i, new_heading: Vector2i, new_cells: Array[V
 func _set_state(new_state: SwarmState) -> void:
     state = new_state
     if new_state != SwarmState.NO_PATH and new_state != SwarmState.STALLED \
-            and new_state != SwarmState.SPAWN_FAILED:
+            and new_state != SwarmState.SPAWN_FAILED and new_state != SwarmState.REPLANNING:
         status_note = ""
+    if new_state == SwarmState.IDLE or new_state == SwarmState.MANUAL or new_state == SwarmState.SUCCESS \
+            or new_state == SwarmState.NO_PATH or new_state == SwarmState.STALLED \
+            or new_state == SwarmState.SPAWN_FAILED:
+        mission_active = false
     _update_status()
 
 func _status_text() -> String:
@@ -708,6 +778,8 @@ func _status_text() -> String:
             text = "STALLED"
         SwarmState.SPAWN_FAILED:
             text = "SPAWN FAILED"
+        SwarmState.REPLANNING:
+            text = "REPLANNING"
     if status_note != "":
         text += ": " + status_note
     return text
@@ -721,6 +793,8 @@ func _update_status() -> void:
         color = STATUS_GOOD_COLOR
     elif state == SwarmState.NO_PATH or state == SwarmState.STALLED or state == SwarmState.SPAWN_FAILED:
         color = STATUS_BAD_COLOR
+    elif state == SwarmState.REPLANNING:
+        color = STATUS_REPLAN_COLOR
     status_label.add_theme_color_override("font_color", color)
 
     # The swarm count and the formation mode, small and always visible.
@@ -736,7 +810,13 @@ func _count_text() -> String:
         mode_name = "COMPACT"
     elif formation_mode == FormationMode.BRIDGE:
         mode_name = "BRIDGE"
-    return "%d MOTES  %s" % [motes.size(), mode_name]
+    var text := "%d MOTES  %s" % [motes.size(), mode_name]
+    if replan_count > 0:
+        text += "   REPLANS %d" % replan_count
+    var title: String = world.scenario_definition.get("title", "")
+    if title != "":
+        text = title + "   " + text
+    return text
 
 # Enters NO_PATH or STALLED. Nothing moves: `settled` is set so the swarm does
 # not tidy its arrangement either, and the current safe arrangement is kept.
@@ -754,6 +834,8 @@ func _start_planning() -> void:
     compact_explored = 0
     bridge_explored = 0
     _clear_route()
+    _reset_mission()
+    mission_active = true
     planning_time_left = PLANNING_PAUSE
     _set_state(SwarmState.PLANNING)
     queue_redraw()
@@ -771,6 +853,17 @@ func _tick_planning(delta: float) -> void:
 #   4. Nothing works: NO_PATH, with the reasons.
 func _run_planner() -> void:
     var count := motes.size()
+    # The planner looks at the world as it is right now, so any change that was
+    # waiting to be looked at is covered.
+    _layout_dirty = false
+
+    # A Mote standing over a hazard cell is held up only by the bridge line. FLEXIBLE
+    # and COMPACT groups spread over solid ground, so they cannot take over from here
+    # (even if the line's front cell is on solid ground). Only a bridge can continue.
+    if _any_mote_over_hazard():
+        print("Swarm planner: a Mote is standing over the hazard, so only a BRIDGE can continue.")
+        _try_bridge("a Mote is standing over the hazard")
+        return
 
     # Strategy 1: FLEXIBLE
     var flexible_route: Array[Vector2i] = pathfinder.find_group_path(
@@ -821,6 +914,13 @@ func _run_planner() -> void:
         _set_state(SwarmState.RECONFIGURING)
         print("Swarm planner: reconfiguring into a compact formation.")
 
+# True if any Mote stands on a hazard cell.
+func _any_mote_over_hazard() -> bool:
+    for cell in mote_cells:
+        if world.is_hazard(cell):
+            return true
+    return false
+
 # Stores the chosen route and starts following it (or finishes at once if the
 # center is already on the goal).
 func _begin_route(chosen: Array[Vector2i]) -> void:
@@ -842,6 +942,157 @@ func _begin_route(chosen: Array[Vector2i]) -> void:
 func _clear_route() -> void:
     route.clear()
     route_index = 0
+
+# ---------- Mission clock and dynamic obstacles ----------
+
+# Starts a clean mission record (also used by R).
+func _reset_mission() -> void:
+    mission_active = false
+    mission_time = 0.0
+    mission_steps = 0
+    replan_count = 0
+    route_invalidated = false
+    replacement_strategy = ""
+    replan_log.clear()
+    invalid_route.clear()
+    invalid_cell = Vector2i(-1, -1)
+    replan_time_left = 0.0
+    if _overlay != null:
+        _overlay.queue_redraw()
+    _layout_dirty = false
+    _changed_ids.clear()
+    _replan_from_strategy = ""
+
+# Asks for the test key (T) event. A real key press does the same. Tests and demos
+# without a keyboard call this directly.
+func press_test_key() -> void:
+    _test_key_queued = true
+
+# The cells the Motes stand on or are gliding into. A dynamic obstacle is never put
+# on any of them.
+func _occupied_cells() -> Array[Vector2i]:
+    var cells: Array[Vector2i] = mote_cells.duplicate()
+    if moving:
+        for cell in pending_cells:
+            if not cells.has(cell):
+                cells.append(cell)
+    return cells
+
+# Runs once per physics frame, before the group moves: advances the mission clock and
+# lets the world change its dynamic obstacles when a deterministic trigger is met.
+func _update_mission_and_dynamics(delta: float) -> void:
+    var key_down := Input.is_physical_key_pressed(KEY_T)
+    if key_down and not _test_key_was_down:
+        _test_key_queued = true
+    _test_key_was_down = key_down
+
+    if mission_active:
+        mission_time += delta
+    if not world.has_dynamic_obstacles():
+        _test_key_queued = false
+        return
+
+    var context := {"mission_active": mission_active, "time": mission_time, "anchor": anchor_cell, "key": _test_key_queued}
+    _test_key_queued = false
+    world.evaluate_dynamics(context, _occupied_cells())
+
+# A dynamic obstacle changed. The swarm only LOOKS at its route at the next cell
+# boundary (see _choose_next_move), never in the middle of a glide.
+func _on_dynamic_changed(ids: Array) -> void:
+    _layout_dirty = true
+    for id in ids:
+        if not _changed_ids.has(id):
+            _changed_ids.append(id)
+    queue_redraw()
+
+# ---------- Replanning ----------
+
+# True if the route the swarm is following no longer works. Only the centers still
+# ahead are checked, with the same rule the planner used for the strategy in use.
+# Only a swarm that is navigating (or gathering for) a planned route can be invalid.
+func _plan_is_invalid() -> bool:
+    if state != SwarmState.NAVIGATING and state != SwarmState.RECONFIGURING:
+        return false
+    if finishing_bridge or route.is_empty():
+        return false
+    invalid_cell = _first_invalid_center()
+    return invalid_cell != Vector2i(-1, -1)
+
+# The first center ahead on the route where the current strategy no longer fits, or
+# (-1, -1) if the whole rest of the route still works.
+func _first_invalid_center() -> Vector2i:
+    var count := motes.size()
+    for i in range(route_index, route.size()):
+        var center := route[i]
+        var fits := false
+        match formation_mode:
+            FormationMode.BRIDGE:
+                fits = world.bridge_line_valid(center, bridge_direction, count)
+            FormationMode.COMPACT:
+                fits = world.cluster_fits(center, count, _compact_plan_radius())
+            _:
+                fits = world.cluster_fits(center, count, cohesion_radius) and world.free_cells_around(center) >= FLEXIBLE_MIN_OPEN
+        if not fits:
+            return center
+    return Vector2i(-1, -1)
+
+# The route is invalid: stop where we are (every Mote is on a cell center), keep the
+# old route to show it, and plan again after a short pause so it can be read.
+func _begin_replanning() -> void:
+    replan_count += 1
+    route_invalidated = true
+    _replan_from_strategy = strategy_name
+    invalid_route = route.slice(route_index)
+    for mote in motes:
+        mote.finish_move()
+    _clear_route()
+    reconfig_steps = 0
+    regroup_steps = 0
+    replan_time_left = REPLAN_PAUSE
+    settled = true
+    status_note = "route blocked at %s" % invalid_cell
+    _set_state(SwarmState.REPLANNING)
+    _overlay.queue_redraw()
+    print("Swarm: REPLANNING (%d) - the %s route is blocked at %s (changed: %s)." % [
+        replan_count, _replan_from_strategy, invalid_cell, _changed_ids])
+    queue_redraw()
+
+func _tick_replanning(delta: float) -> void:
+    replan_time_left -= delta
+    if replan_time_left <= 0.0:
+        _run_replanner()
+
+# Chooses a strategy again, exactly as at the start of a mission: FLEXIBLE, then
+# COMPACT, then BRIDGE when the world has hazards, else NO_PATH. It plans from where
+# the swarm stands now.
+func _run_replanner() -> void:
+    var entry := {
+        "index": replan_count,
+        "time": mission_time,
+        "changed": _changed_ids.duplicate(),
+        "blocked_at": invalid_cell,
+        "from_strategy": _replan_from_strategy,
+        "old_route_remaining": invalid_route.size()}
+    _changed_ids.clear()
+    flexible_explored = 0
+    compact_explored = 0
+    bridge_explored = 0
+    invalid_route = []
+    invalid_cell = Vector2i(-1, -1)
+    status_note = ""
+    _overlay.queue_redraw()
+
+    _run_planner()
+
+    var found := state != SwarmState.NO_PATH and state != SwarmState.STALLED
+    entry["outcome"] = SwarmState.keys()[state]
+    entry["to_strategy"] = strategy_name if found else ""
+    entry["new_route_length"] = route.size() if found else 0
+    entry["explored"] = [flexible_explored, compact_explored, bridge_explored]
+    replacement_strategy = entry["to_strategy"]
+    replan_log.append(entry)
+    print("Swarm: replan %d finished: %s -> %s, %s." % [replan_count, _replan_from_strategy, replacement_strategy if found else "no strategy", entry["outcome"]])
+    queue_redraw()
 
 # ---------- Reconfiguring ----------
 
@@ -1790,6 +2041,27 @@ func _draw_bridge_support() -> void:
 
 # The line follows the group CENTER, because the whole swarm travels along it.
 # Only the route is drawn: no goal circle or radius ring.
+# While REPLANNING: the route that became invalid, as a dashed line in the failure
+# color, and a ring with a cross on the first center where it no longer works. Drawn on
+# the overlay (a layer above the obstacles), so it is called when the overlay redraws.
+func _draw_invalid_route() -> void:
+    if state != SwarmState.REPLANNING or invalid_route.is_empty():
+        return
+    var width := maxf(2.0, 3.0 * _cell_scale())
+    var color := Color(STATUS_BAD_COLOR, 0.8)
+    var previous: Vector2 = world.cell_to_world(anchor_cell)
+    for center in invalid_route:
+        var point: Vector2 = world.cell_to_world(center)
+        _overlay.draw_dashed_line(previous, point, color, width, 6.0 * _cell_scale() + 2.0, true)
+        previous = point
+    if invalid_cell != Vector2i(-1, -1):
+        var mark: Vector2 = world.cell_to_world(invalid_cell)
+        var radius: float = world.cell_size * 0.38
+        _overlay.draw_arc(mark, radius, 0.0, TAU, 32, STATUS_BAD_COLOR, width, true)
+        var arm := radius * 0.6
+        _overlay.draw_line(mark + Vector2(-arm, -arm), mark + Vector2(arm, arm), STATUS_BAD_COLOR, width, true)
+        _overlay.draw_line(mark + Vector2(-arm, arm), mark + Vector2(arm, -arm), STATUS_BAD_COLOR, width, true)
+
 func _draw_route() -> void:
     if route.is_empty():
         return

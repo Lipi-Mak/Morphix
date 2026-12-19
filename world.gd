@@ -5,14 +5,21 @@ extends Node2D
 # Other scripts (grid drawing, pathfinding, the swarm) ask the World about cells
 # instead of keeping their own copies of the numbers.
 #
-# This is a @tool script ONLY so that the demo checkboxes can exclude each other
-# inside the Godot editor too (the Inspector shows what this script does). In the
-# editor it does nothing else: it never builds the layout and never spawns
-# obstacles into the scene being edited (see Engine.is_editor_hint below).
+# What is in the world comes from a named SCENARIO (scenarios.gd): a fixed,
+# hand-made environment with its grid, start, goal, obstacles, hazards and dynamic
+# obstacles. Nothing is random. The default scenario is "baseline", the plain map.
+#
+# This is a @tool script ONLY so that the scenario choice and the four older demo
+# checkboxes can exclude each other inside the Godot editor too (the Inspector shows
+# what this script does). In the editor it does nothing else: it never builds the
+# layout and never spawns obstacles into the scene being edited (see
+# Engine.is_editor_hint below).
 
 const OBSTACLE_SCENE := preload("res://obstacle.tscn")
 const ObstacleScript := preload("res://obstacle.gd")
 const Footprints := preload("res://footprints.gd")
+const Scenarios := preload("res://scenarios.gd")
+const Dynamics := preload("res://dynamics.gd")
 const Shape := ObstacleScript.Shape
 
 @export var columns := 24
@@ -20,131 +27,54 @@ const Shape := ObstacleScript.Shape
 @export var cell_size := 48
 
 # Cells the robot may not enter, as (column, row). (0, 0) is the top-left cell.
+# These are the SCENE's own obstacles (the default map's five squares). They belong to
+# the scenarios built on the default map (baseline, corridor, bridge).
 @export var blocked_cells: Array[Vector2i] = []
 
-# Optional look for any single blocked cell, as {cell: Obstacle.Shape}. It wins
-# over the demo_shapes look. Cells with no entry anywhere are drawn as squares, so
-# the DEFAULT map shows only plain squares. The look never changes what is blocked.
+# Optional look for any single blocked cell, as {cell: Obstacle.Shape}. It wins over
+# the shape the scenario gives. The look never changes what is blocked.
 @export var obstacle_shapes: Dictionary = {}
 
-# ---- Demo scenarios ----
-# All four are OFF by default, so the default map above is unchanged. Only ONE can
-# be on at a time: switching one on switches the others off (see _demo_changed).
-# They can be switched while the game runs: the layout is rebuilt and the swarm
-# restarts.
+# ---- Scenarios ----
+# The environment to load. Switching it while the game runs rebuilds the layout and
+# restarts the swarm. Setting it to one of the four older demo ids also ticks the
+# matching checkbox below, and ticking a checkbox sets the scenario, so there is
+# always exactly ONE scenario and the checkboxes never disagree with it.
+@export_enum("baseline", "warehouse", "debris", "corridor", "bridge", "dynamic", "shapes", "large") var scenario := "baseline":
+    set = _set_scenario
 
-# Three solid wall columns (16 to 18) are added to the obstacles, leaving a single
-# 1-wide corridor at row 6. A loosely spread swarm has no room there, a compact one
-# does.
+# The older demo checkboxes, kept as shortcuts for the scenario of the same name
+# (demo_corridor = "corridor", demo_bridge = "bridge", demo_shapes = "shapes",
+# demo_large_map = "large"). Only ONE scenario can be on, so switching one on switches
+# the others off. They are real stored properties (not just aliases) so that a scene
+# saved with several of them on is resolved in one fixed way (see _enter_tree).
 @export var demo_corridor := false:
     set = _set_demo_corridor
-
-# Columns 16 and 17 become a HAZARD strip over the full height: ground that does
-# not exist. A hazard cell is not a solid obstacle, it is unsupported, so no normal
-# Mote may stand on it (see is_free). Only a bridge line can cross it (see
-# bridge_line_valid). The corridor's solid walls would cover the same columns and
-# leave nothing to cross, which is one reason only one demo can be on.
 @export var demo_bridge := false:
     set = _set_demo_bridge
-
-# A deterministic mixture of single-cell obstacle shapes (square, rectangle,
-# triangle, circle, kite) around the default map's five cells. It tests that the
-# swarm treats every look the same: blocked cells decide, shapes never do.
 @export var demo_shapes := false:
     set = _set_demo_shapes
-
-# A bigger map (large_columns x large_rows cells of large_cell_size pixels) with
-# many MULTI-CELL obstacles. It replaces the default layout while it is on, and the
-# default grid size, start and goal come back when it is switched off.
 @export var demo_large_map := false:
     set = _set_demo_large_map
 
-# A modifier of demo_large_map, not a fifth demo: it walls the goal in on purpose,
-# so the large map has a layout that no swarm can solve (the swarm must report
-# NO_PATH). It does nothing while demo_large_map is off.
+# A modifier of the "large" scenario, not another scenario: it walls the goal in on
+# purpose, so there is a layout that no swarm can solve (the swarm must report
+# NO_PATH). It does nothing while another scenario is loaded.
 @export var large_map_sealed := false:
     set = _set_large_map_sealed
 
-# The large map. 32 x 20 cells of 30 px is 960 x 600 px: it fits the 1152 x 648
-# window with room for the status line below the grid.
+# The "large" scenario's grid (the other named scenarios define their own in
+# scenarios.gd). 32 x 20 cells of 30 px is 960 x 600 px: it fits the 1152 x 648 window
+# with room for the status line below the grid.
 @export var large_columns := 32
 @export var large_rows := 20
 @export var large_cell_size := 30
 @export var large_start_cell := Vector2i(2, 10)
 @export var large_goal_cell := Vector2i(29, 10)
 
-# Priority when a loaded scene has several demos on at once (the first one on
-# stays on, the rest are switched off). Not related to which was switched last.
+# The old checkbox names in priority order, for a scene saved with several on (the
+# first one on stays on). Maps each to its scenario id.
 const DEMO_FLAGS: Array[String] = ["demo_bridge", "demo_corridor", "demo_shapes", "demo_large_map"]
-
-const DEMO_BRIDGE_COLUMNS: Array[int] = [16, 17]
-const DEMO_WALL_COLUMNS: Array[int] = [16, 17, 18]
-const DEMO_CORRIDOR_ROW := 6
-
-# demo_shapes: the look of each obstacle cell. The first five are the default
-# map's own cells (same positions), the rest are scattered singles with room to
-# walk between them. Fixed, not random.
-const DEMO_SHAPE_CELLS := {
-    Vector2i(10, 6): Shape.SQUARE,
-    Vector2i(11, 6): Shape.RECTANGLE,
-    Vector2i(12, 6): Shape.TRIANGLE,
-    Vector2i(13, 6): Shape.CIRCLE,
-    Vector2i(14, 6): Shape.QUADRILATERAL,
-    Vector2i(3, 2): Shape.TRIANGLE,
-    Vector2i(6, 3): Shape.CIRCLE,
-    Vector2i(8, 1): Shape.SQUARE,
-    Vector2i(12, 2): Shape.QUADRILATERAL,
-    Vector2i(15, 3): Shape.RECTANGLE,
-    Vector2i(18, 2): Shape.TRIANGLE,
-    Vector2i(21, 3): Shape.CIRCLE,
-    Vector2i(4, 9): Shape.RECTANGLE,
-    Vector2i(7, 10): Shape.QUADRILATERAL,
-    Vector2i(10, 9): Shape.CIRCLE,
-    Vector2i(13, 10): Shape.TRIANGLE,
-    Vector2i(16, 8): Shape.SQUARE,
-    Vector2i(19, 10): Shape.QUADRILATERAL,
-    Vector2i(22, 9): Shape.RECTANGLE
-}
-
-# demo_large_map: the obstacles. Each has a shape, the map cell of the top-left
-# corner of its bounding box ("at"), the size before rotating, and a number of
-# quarter turns. The cells it blocks come from footprints.gd. Snaking route: the
-# first barrier (kite, irregular blob, square) leaves a gap at the bottom, the
-# second (squares, triangle, rectangle, disk) leaves one at the top.
-const LARGE_OBSTACLES: Array[Dictionary] = [
-    # west, around the start
-    {"shape": Shape.L_SHAPE, "at": Vector2i(2, 3), "size": Vector2i(3, 3), "rotation": 2},
-    {"shape": Shape.RECTANGLE, "at": Vector2i(2, 15), "size": Vector2i(3, 2), "rotation": 0},
-    {"shape": Shape.SQUARE, "at": Vector2i(6, 17), "size": Vector2i(2, 2), "rotation": 0},
-    {"shape": Shape.TRIANGLE, "at": Vector2i(5, 6), "size": Vector2i(3, 3), "rotation": 1},
-    # first barrier
-    {"shape": Shape.QUADRILATERAL, "at": Vector2i(10, 0), "size": Vector2i(4, 6), "rotation": 0},
-    {"shape": Shape.IRREGULAR, "at": Vector2i(10, 6), "size": Vector2i(5, 5), "rotation": 0},
-    {"shape": Shape.SQUARE, "at": Vector2i(11, 11), "size": Vector2i(2, 2), "rotation": 0},
-    # middle
-    {"shape": Shape.RECTANGLE, "at": Vector2i(16, 13), "size": Vector2i(2, 3), "rotation": 0},
-    {"shape": Shape.TRIANGLE, "at": Vector2i(14, 16), "size": Vector2i(4, 4), "rotation": 0},
-    {"shape": Shape.L_SHAPE, "at": Vector2i(15, 2), "size": Vector2i(3, 3), "rotation": 3},
-    {"shape": Shape.SQUARE, "at": Vector2i(17, 8), "size": Vector2i(2, 2), "rotation": 0},
-    # second barrier
-    {"shape": Shape.SQUARE, "at": Vector2i(21, 7), "size": Vector2i(2, 2), "rotation": 0},
-    {"shape": Shape.TRIANGLE, "at": Vector2i(20, 9), "size": Vector2i(4, 4), "rotation": 3},
-    {"shape": Shape.RECTANGLE, "at": Vector2i(21, 13), "size": Vector2i(3, 2), "rotation": 0},
-    {"shape": Shape.CIRCLE, "at": Vector2i(19, 15), "size": Vector2i(5, 5), "rotation": 0},
-    # east, around the goal
-    {"shape": Shape.RECTANGLE, "at": Vector2i(26, 4), "size": Vector2i(2, 3), "rotation": 1},
-    {"shape": Shape.SQUARE, "at": Vector2i(27, 14), "size": Vector2i(3, 3), "rotation": 0},
-    {"shape": Shape.TRIANGLE, "at": Vector2i(26, 0), "size": Vector2i(3, 3), "rotation": 2},
-    {"shape": Shape.L_SHAPE, "at": Vector2i(25, 17), "size": Vector2i(3, 3), "rotation": 1}
-]
-
-# Added to the large map by large_map_sealed: three bars that close a box around
-# the goal (the right side of the box is the edge of the grid).
-const LARGE_SEALING_OBSTACLES: Array[Dictionary] = [
-    {"shape": Shape.RECTANGLE, "at": Vector2i(27, 8), "size": Vector2i(5, 1), "rotation": 0},
-    {"shape": Shape.RECTANGLE, "at": Vector2i(27, 12), "size": Vector2i(5, 1), "rotation": 0},
-    {"shape": Shape.RECTANGLE, "at": Vector2i(27, 9), "size": Vector2i(1, 3), "rotation": 0}
-]
 
 # The unsupported cells. Empty on the default map. Built together with
 # blocked_cells, so everything reads one final layout.
@@ -152,31 +82,48 @@ var hazard_cells: Array[Vector2i] = []
 
 # Every obstacle of the final layout, in drawing order. Each entry:
 #   "shape"      Obstacle.Shape (the look)
+#   "role"       what it is in the scenario ("shelf", "pillar"...), for people and tests
 #   "at"         map cell of the top-left corner of its bounding box
 #   "footprint"  its cells relative to "at"
 #   "cells"      the same cells on the map (what it blocks)
+#   "dynamic"    (only dynamic obstacles) the id of the dynamic obstacle
 # blocked_cells is exactly the union of the "cells" of all obstacles, plus any
 # cell a scene or a test added by hand.
 var obstacles: Array[Dictionary] = []
 
 # Problems found while building the layout (an obstacle that overlaps another, leaves
-# the grid, covers the start or goal, or is not one connected piece). Such an
-# obstacle is left out completely, so the drawing and the blocked cells still agree.
+# the grid, covers the start or goal, is not one connected piece, or has a shape that
+# does not fit its role). Such an obstacle is left out completely, so the drawing and
+# the blocked cells still agree.
 var layout_problems: Array[String] = []
 
-# Sent when the layout changes while the game is running (a demo flag was
-# switched). Anything holding a plan or a position, like the Swarm, restarts.
+# The scenario as built (see Scenarios.definition): title, expected behavior, dynamic
+# obstacles. Empty before the layout is built.
+var scenario_definition: Dictionary = {}
+
+# A scenario definition to use INSTEAD of the catalog's (same format as
+# Scenarios.definition). Not exported and not saved: code and tests set it before the
+# World enters the tree, to try a layout or a dynamic trigger that is not in the catalog.
+var custom_scenario: Dictionary = {}
+
+# Sent when the whole layout changes while the game is running (another scenario was
+# loaded). Anything holding a plan or a position, like the Swarm, restarts.
 signal layout_changed
+
+# Sent when one or more DYNAMIC obstacles changed while the layout stays the same
+# otherwise (an obstacle appeared, moved or disappeared). It carries their ids. The Swarm
+# reacts by checking its route.
+signal dynamic_changed(ids: Array)
 
 # Where the robot begins and where it should end up, as (column, row).
 @export var start_cell := Vector2i(5, 6)
 @export var goal_cell := Vector2i(20, 6)
 
-# The blocked cells exactly as the scene defines them, before any demo adds its own.
+# The blocked cells exactly as the scene defines them, before any scenario adds its own.
 var _base_blocked_cells: Array[Vector2i] = []
 
-# The grid size, start and goal exactly as the scene defines them. The large map
-# replaces the live values above and gives these back when it is switched off.
+# The grid size, start and goal exactly as the scene defines them. A scenario with its
+# own grid replaces the live values above and gives these back when it is switched off.
 var _base_columns := 0
 var _base_rows := 0
 var _base_cell_size := 0
@@ -185,40 +132,57 @@ var _base_goal_cell := Vector2i.ZERO
 
 # The obstacle scenes this World has spawned, so they can be replaced, never doubled.
 var _obstacle_nodes: Array[Node] = []
+# The node of each dynamic obstacle that is currently there: {id: node}.
+var _dynamic_nodes: Dictionary = {}
 
 # True once the final blocked cells have been built.
 var _layout_built := false
 
 # How many times the final layout has been built (diagnostics and tests: loading
-# a scene builds it exactly once, however the demo flags were saved).
+# a scene builds it exactly once, however the scenario or demo flags were saved).
 var layout_build_count := 0
 
+# ---- Dynamic obstacles ----
+# {id: pose name} for every dynamic obstacle of the scenario.
+var dynamic_poses: Dictionary = {}
+# Events that already fired, as "id:event index". A key event can fire again.
+var _dynamic_fired: Dictionary = {}
+# Everything that changed, in order: {"id", "pose", "from", "time"}. For tests and metrics.
+var dynamic_log: Array[Dictionary] = []
+# How many times a due change had to wait because a Mote was in the way.
+var dynamic_deferred := 0
+
 # Initialization order (each step uses the result of the one before):
-#   1. _enter_tree: take the default blocked cells and grid size from the scene,
-#      add what the active demo adds, remove duplicates. This is the FINAL layout.
-#      It runs before any node's _ready, so the Swarm and the planner always see
-#      the final set no matter where they sit in the scene tree.
+#   1. _enter_tree: resolve which scenario is wanted, take the default blocked cells
+#      and grid size from the scene, build the final layout (blocked cells, hazards,
+#      obstacles). It runs before any node's _ready, so the Swarm and the planner
+#      always see the final set no matter where they sit in the scene tree.
 #   2. _ready: spawn one obstacle scene for every obstacle of that final layout.
-# Switching a demo while the game runs repeats both steps (see _refresh_layout), so
-# the obstacles and blocked_cells never disagree.
+# Switching the scenario while the game runs repeats both steps (see _refresh_layout),
+# so the obstacles and blocked_cells never disagree.
 func _enter_tree() -> void:
-    # A scene file can contain several demo flags as true (the editor saved them
-    # while one was ticked, or the file was edited by hand). Resolve that here, in
-    # one fixed way that does not depend on the order of the lines in the file:
-    # the first flag of DEMO_FLAGS that is on stays on, the others are turned off.
-    var on: Array[String] = []
+    # A scene file can contain several scenarios at once (the editor saved a scenario
+    # and ticked checkboxes, or the file was edited by hand). Resolve that here, in
+    # one fixed way that does not depend on the order of the lines in the file: a
+    # scenario that is not "baseline" wins, otherwise the first checkbox of
+    # DEMO_FLAGS that is on.
+    var wanted := scenario
+    var flags_on: Array[String] = []
     for flag in DEMO_FLAGS:
         if get(flag):
-            on.append(flag)
-    if on.size() > 1:
-        push_warning("World: the scene has several demos on (%s). Only one can be on: keeping %s." % [", ".join(on), on[0]])
-        _switching_demo = true
-        for flag in on.slice(1):
-            set(flag, false)
-        _switching_demo = false
-        notify_property_list_changed()     # let the Inspector show the corrected values
+            flags_on.append(flag)
+    if wanted == "baseline" and not flags_on.is_empty():
+        wanted = Scenarios.LEGACY_FLAGS[flags_on[0]]
+    var on_count := flags_on.size() + (1 if scenario != "baseline" else 0)
+    if on_count > 1 or (flags_on.size() == 1 and scenario != "baseline" and Scenarios.LEGACY_FLAGS[flags_on[0]] != scenario):
+        push_warning("World: the scene has several scenarios on (scenario %s, checkboxes %s). Only one can be on: keeping %s." % [scenario, ", ".join(flags_on), wanted])
+    if not Scenarios.is_known(wanted):
+        push_warning("World: unknown scenario '%s', using baseline." % wanted)
+        wanted = "baseline"
+    _store_scenario(wanted)
+    notify_property_list_changed()     # let the Inspector show the corrected values
 
-    # In the editor, stop here: only the flags are kept consistent.
+    # In the editor, stop here: only the choice is kept consistent.
     if Engine.is_editor_hint():
         return
 
@@ -368,22 +332,35 @@ func cell_to_world(cell: Vector2i) -> Vector2:
 func world_to_cell(position: Vector2) -> Vector2i:
     return Vector2i((position / cell_size).floor())
 
-# Builds the final layout:
-#   - grid size, start and goal: the scene's, or the large map's
-#   - obstacles: the scene's cells (plus the corridor walls or the demo_shapes cells)
-#     as single-cell obstacles, or the large map's multi-cell obstacles
+# Builds the final layout from the scenario:
+#   - grid size, start and goal: the scene's, or the scenario's own
+#   - obstacles: the scene's cells (the default map's five squares) when the scenario is
+#     built on the default map, plus the scenario's own obstacles with their footprints
 #   - blocked_cells: every cell of every obstacle, each listed once
-#   - hazard_cells: the bridge strip, never on top of a solid obstacle
+#   - hazard_cells: the scenario's unsupported cells, never on top of a solid obstacle
+#   - dynamic obstacles: placed in the pose they start in
 func _build_final_blocked_cells() -> void:
     layout_build_count += 1
     layout_problems = []
 
-    if demo_large_map:
-        columns = large_columns
-        rows = large_rows
-        cell_size = large_cell_size
-        start_cell = large_start_cell
-        goal_cell = large_goal_cell
+    var def := Scenarios.definition(scenario, _base_columns, _base_rows, large_map_sealed)
+    if not custom_scenario.is_empty():
+        def = custom_scenario.duplicate(true)
+    elif scenario == "large":
+        # The large scenario's grid can be set with the large_* exports.
+        def["columns"] = large_columns
+        def["rows"] = large_rows
+        def["cell_size"] = large_cell_size
+        def["start"] = large_start_cell
+        def["goal"] = large_goal_cell
+    scenario_definition = def
+
+    if def["grid"] == "own":
+        columns = def["columns"]
+        rows = def["rows"]
+        cell_size = def["cell_size"]
+        start_cell = def["start"]
+        goal_cell = def["goal"]
     else:
         columns = _base_columns
         rows = _base_rows
@@ -393,43 +370,70 @@ func _build_final_blocked_cells() -> void:
 
     var final_cells: Array[Vector2i] = []
     obstacles = []
-    if demo_large_map:
-        var defs: Array = LARGE_OBSTACLES.duplicate()
-        if large_map_sealed:
-            defs.append_array(LARGE_SEALING_OBSTACLES)
-        var resolved := resolve_obstacles(defs, final_cells)
-        obstacles.assign(resolved["obstacles"])
-        layout_problems.assign(resolved["problems"])
-    else:
-        var singles: Array[Vector2i] = _base_blocked_cells.duplicate()
-        if demo_corridor:
-            singles.append_array(_demo_corridor_cells())
-        if demo_shapes:
-            singles.append_array(DEMO_SHAPE_CELLS.keys())
-        for cell in singles:
+
+    # The scene's own cells first, each once, as plain squares.
+    if def["scene_obstacles"]:
+        for cell in _base_blocked_cells:
             if not final_cells.has(cell):
                 final_cells.append(cell)
                 obstacles.append({
                     "shape": shape_of(cell),
+                    "role": "obstacle",
                     "at": cell,
                     "footprint": Footprints.cells(Shape.SQUARE),
                     "cells": [cell] as Array[Vector2i]})
-    blocked_cells = final_cells
+
+    var resolved := resolve_obstacles(def["obstacles"], final_cells)
+    obstacles.append_array(resolved["obstacles"])
+    layout_problems.assign(resolved["problems"])
 
     # Hazard cells, each once, and never on top of a solid obstacle.
     var final_hazards: Array[Vector2i] = []
-    if demo_bridge:
-        for cell in _demo_bridge_cells():
-            if not final_cells.has(cell) and not final_hazards.has(cell):
-                final_hazards.append(cell)
+    for rect in def["hazards"]:
+        for x in range(rect.position.x, rect.end.x):
+            for y in range(rect.position.y, rect.end.y):
+                var cell := Vector2i(x, y)
+                if in_bounds(cell) and not final_cells.has(cell) and not final_hazards.has(cell):
+                    final_hazards.append(cell)
     hazard_cells = final_hazards
 
-# Turns obstacle definitions (dictionaries with "shape", "at", "size", "rotation")
-# into obstacles, in order. `claimed` is the list of cells already blocked: every
+    # Dynamic obstacles start in their first pose. Every pose they can ever take must be
+    # a valid place, so a change later can only fail because something is in the way.
+    dynamic_poses = {}
+    _dynamic_fired = {}
+    _dynamic_waiting = {}
+    dynamic_log = []
+    dynamic_deferred = 0
+    for d in def["dynamic"]:
+        dynamic_poses[d["id"]] = d["initial"]
+        for pose in d["poses"].keys():
+            var at = d["poses"][pose]
+            if at == null:
+                continue
+            var check_claimed: Array[Vector2i] = final_cells.duplicate()
+            var test := resolve_obstacles([_dynamic_def(d, at)], check_claimed)
+            if not test["problems"].is_empty():
+                layout_problems.append("dynamic obstacle '%s' pose '%s': %s" % [d["id"], pose, test["problems"][0]])
+        var start_at = d["poses"][d["initial"]]
+        if start_at != null:
+            var placed := resolve_obstacles([_dynamic_def(d, start_at)], final_cells)
+            for entry in placed["obstacles"]:
+                entry["dynamic"] = d["id"]
+                obstacles.append(entry)
+    blocked_cells = final_cells
+
+# The obstacle definition of a dynamic obstacle standing at `at`.
+func _dynamic_def(d: Dictionary, at: Vector2i) -> Dictionary:
+    return {"shape": d["shape"], "at": at, "size": d["size"], "rotation": d["rotation"], "role": d["role"]}
+
+# Turns obstacle definitions (dictionaries with "shape", "at", "size", "rotation" and
+# "role") into obstacles, in order. `claimed` is the list of cells already blocked: every
 # accepted obstacle's cells are appended to it. Returns {"obstacles": [...],
 # "problems": [...]}. An obstacle is REJECTED, whole, and reported when:
 #   - its footprint is empty (a size the shape does not support) or not one
 #     connected piece,
+#   - its shape does not fit its role (a shelf must be a rectangle; the "test" role
+#     accepts any shape),
 #   - a cell is outside the grid, or is the start or the goal cell,
 #   - a cell is already claimed, so footprints can never overlap by accident.
 # It uses the live grid size, start and goal.
@@ -439,13 +443,21 @@ func resolve_obstacles(defs: Array, claimed: Array[Vector2i]) -> Dictionary:
     for def in defs:
         var shape_id: int = def["shape"]
         var origin: Vector2i = def["at"]
-        var footprint := Footprints.cells(shape_id, def.get("size", Vector2i.ONE), def.get("rotation", 0))
+        var size: Vector2i = def.get("size", Vector2i.ONE)
+        var role: String = def.get("role", "test")
+        var footprint := Footprints.cells(shape_id, size, def.get("rotation", 0))
+        # A single cell may be drawn differently by obstacle_shapes (a look only).
+        if footprint.size() == 1 and obstacle_shapes.has(origin):
+            shape_id = int(obstacle_shapes[origin])
         var label := "%s obstacle at %s" % [ObstacleScript.shape_name(shape_id), origin]
         if footprint.is_empty():
-            problems.append("%s has no footprint for size %s" % [label, def.get("size", Vector2i.ONE)])
+            problems.append("%s has no footprint for size %s" % [label, size])
             continue
         if not Footprints.is_one_piece(footprint):
             problems.append("%s is not one connected piece" % label)
+            continue
+        if not Scenarios.role_allows(role, int(def["shape"])):
+            problems.append("%s: a %s cannot be a %s" % [label, role, ObstacleScript.shape_name(int(def["shape"]))])
             continue
         var cells := Footprints.placed(footprint, origin)
         var problem := ""
@@ -462,81 +474,90 @@ func resolve_obstacles(defs: Array, claimed: Array[Vector2i]) -> Dictionary:
             problems.append("%s was left out: %s" % [label, problem])
             continue
         claimed.append_array(cells)
-        accepted.append({"shape": shape_id, "at": origin, "footprint": footprint, "cells": cells})
+        accepted.append({"shape": shape_id, "role": role, "at": origin, "footprint": footprint, "cells": cells})
     return {"obstacles": accepted, "problems": problems}
 
-# The wall columns, with the corridor row left open.
-func _demo_corridor_cells() -> Array[Vector2i]:
-    var cells: Array[Vector2i] = []
-    for column in DEMO_WALL_COLUMNS:
-        for row in rows:
-            if row != DEMO_CORRIDOR_ROW:
-                cells.append(Vector2i(column, row))
-    return cells
-
-# The hazard strip: every row of the demo columns.
-func _demo_bridge_cells() -> Array[Vector2i]:
-    var cells: Array[Vector2i] = []
-    for column in DEMO_BRIDGE_COLUMNS:
-        for row in rows:
-            cells.append(Vector2i(column, row))
-    return cells
-
-# ---- One demo at a time ----
-#   - Switching one on (in the Inspector, or while the game runs) switches every
-#     other one off. The most recently switched-on demo wins.
-#   - While a scene is being LOADED the node is not in the tree yet. The setters
-#     then only store the value, and _enter_tree resolves a conflict once.
+# ---- One scenario at a time ----
+#   - The scenario is ONE value. The four older checkboxes are shortcuts: ticking one
+#     sets the scenario, setting the scenario ticks the matching box and clears the
+#     others, so they can never disagree.
+#   - Switching scenario (in the Inspector, or while the game runs) rebuilds the layout
+#     and restarts the swarm. The most recently switched one wins.
+#   - While a scene is being LOADED the node is not in the tree yet. The setters then
+#     only store the value, and _enter_tree resolves a conflict once.
 # Each setter stores its own value (assigning a property inside its own setter does
-# not call the setter again), then calls _demo_changed.
+# not call the setter again), then calls the shared code below.
 var _switching_demo := false
+
+func _set_scenario(value: String) -> void:
+    if value == scenario:
+        return
+    if not Scenarios.is_known(value):
+        push_warning("World: unknown scenario '%s'." % value)
+        return
+    scenario = value
+    if _switching_demo or not is_inside_tree():
+        return
+    _store_scenario(value)
+    notify_property_list_changed()     # let the Inspector show the corrected checkboxes
+    _refresh_layout()
+
+# Stores the scenario and makes the four checkboxes agree with it.
+func _store_scenario(id: String) -> void:
+    var before := _switching_demo
+    _switching_demo = true
+    scenario = id
+    for flag in DEMO_FLAGS:
+        set(flag, Scenarios.LEGACY_FLAGS[flag] == id)
+    _switching_demo = before
 
 func _set_demo_bridge(value: bool) -> void:
     if value == demo_bridge:
         return
     demo_bridge = value
-    _demo_changed("demo_bridge", value)
+    _checkbox_changed("bridge", value)
 
 func _set_demo_corridor(value: bool) -> void:
     if value == demo_corridor:
         return
     demo_corridor = value
-    _demo_changed("demo_corridor", value)
+    _checkbox_changed("corridor", value)
 
 func _set_demo_shapes(value: bool) -> void:
     if value == demo_shapes:
         return
     demo_shapes = value
-    _demo_changed("demo_shapes", value)
+    _checkbox_changed("shapes", value)
 
 func _set_demo_large_map(value: bool) -> void:
     if value == demo_large_map:
         return
     demo_large_map = value
-    _demo_changed("demo_large_map", value)
+    _checkbox_changed("large", value)
 
 func _set_large_map_sealed(value: bool) -> void:
     if value == large_map_sealed:
         return
     large_map_sealed = value
-    # Only the large map has anything to rebuild.
-    if is_inside_tree() and demo_large_map:
+    # Only the large scenario has anything to rebuild.
+    if is_inside_tree() and scenario == "large":
         _refresh_layout()
 
-func _demo_changed(flag: String, value: bool) -> void:
+func _checkbox_changed(id: String, value: bool) -> void:
     if _switching_demo or not is_inside_tree():
-        return        # being switched off by another demo, or still loading
+        return        # being switched by another setting, or still loading
     if value:
-        _switching_demo = true
-        for other in DEMO_FLAGS:
-            if other != flag and get(other):
-                push_warning("World: %s and %s cannot both be on. Turning %s off." % [flag, other, other])
-                set(other, false)
-        _switching_demo = false
-        notify_property_list_changed()     # let the Inspector show the corrected values
+        if scenario != "baseline" and scenario != id:
+            push_warning("World: %s and %s cannot both be on. Switching to %s." % [id, scenario, id])
+        _store_scenario(id)
+    elif scenario == id:
+        _store_scenario("baseline")
+    else:
+        return
+    notify_property_list_changed()
     _refresh_layout()
 
-# Rebuilds the final layout after a demo flag changed while the game runs.
+# Rebuilds the final layout after the scenario changed while the game runs.
 # Before the World is in the tree, the normal initialization handles it.
 func _refresh_layout() -> void:
     if not _layout_built:
@@ -546,15 +567,144 @@ func _refresh_layout() -> void:
         _spawn_obstacles()
     layout_changed.emit()
 
-# The shape drawn on a single blocked cell. Only affects how the obstacle looks:
-# a cell is blocked because it is in blocked_cells, whatever is drawn on it.
+# The shape drawn on a single blocked cell of the scene's own obstacles. Only affects
+# how the obstacle looks: a cell is blocked because it is in blocked_cells, whatever
+# is drawn on it.
 func shape_of(cell: Vector2i) -> int:
     if obstacle_shapes.has(cell):
         return int(obstacle_shapes[cell])
-    if demo_shapes and DEMO_SHAPE_CELLS.has(cell):
-        return int(DEMO_SHAPE_CELLS[cell])
     return Shape.SQUARE
 
+# ---- Dynamic obstacles ----
+# An obstacle that can appear, move or disappear during a mission, between poses that
+# were all chosen in advance (see scenarios.gd). A change is applied by set_dynamic_pose
+# and only when nothing is in the way, so it can never put an obstacle on a Mote, on a
+# hazard, on the start or goal, or on another obstacle. Triggers are deterministic
+# (dynamics.gd). There is no random movement.
+
+# True if the scenario has dynamic obstacles.
+func has_dynamic_obstacles() -> bool:
+    return not scenario_definition.get("dynamic", []).is_empty()
+
+func _dynamic_definition(id: String) -> Dictionary:
+    for d in scenario_definition.get("dynamic", []):
+        if d["id"] == id:
+            return d
+    return {}
+
+# The cells a dynamic obstacle covers in `pose` (empty if it is not there in that pose).
+func dynamic_pose_cells(id: String, pose: String) -> Array[Vector2i]:
+    var d := _dynamic_definition(id)
+    var none: Array[Vector2i] = []
+    if d.is_empty() or not d["poses"].has(pose) or d["poses"][pose] == null:
+        return none
+    return Footprints.placed(Footprints.cells(d["shape"], d["size"], d["rotation"]), d["poses"][pose])
+
+# The cells a dynamic obstacle blocks right now.
+func dynamic_current_cells(id: String) -> Array[Vector2i]:
+    for entry in obstacles:
+        if entry.get("dynamic", "") == id:
+            return entry["cells"]
+    var none: Array[Vector2i] = []
+    return none
+
+# Why `id` cannot go to `pose` right now, or "" if it can. `occupied` are the cells the
+# Motes stand on or are gliding into.
+func pose_blocker(id: String, pose: String, occupied: Array[Vector2i]) -> String:
+    var own := dynamic_current_cells(id)
+    for cell in dynamic_pose_cells(id, pose):
+        if not in_bounds(cell):
+            return "cell %s is outside the grid" % cell
+        if is_hazard(cell):
+            return "cell %s is a hazard cell" % cell
+        if cell == start_cell or cell == goal_cell:
+            return "cell %s is the start or goal" % cell
+        if blocked_cells.has(cell) and not own.has(cell):
+            return "cell %s is blocked by another obstacle" % cell
+        if occupied.has(cell):
+            return "a Mote is on or moving into cell %s" % cell
+    return ""
+
+# Moves the dynamic obstacle `id` to `pose` if nothing is in the way. Returns true if
+# it changed. `time` is only written to the log. `announce` false lets a caller change
+# several obstacles and send one dynamic_changed afterwards.
+func set_dynamic_pose(id: String, pose: String, occupied: Array[Vector2i] = [], time := 0.0, announce := true) -> bool:
+    var d := _dynamic_definition(id)
+    if d.is_empty() or not d["poses"].has(pose) or dynamic_poses.get(id, "") == pose:
+        return false
+    if pose_blocker(id, pose, occupied) != "":
+        return false
+
+    # Take the old footprint out, put the new one in.
+    for cell in dynamic_current_cells(id):
+        blocked_cells.erase(cell)
+    for i in range(obstacles.size() - 1, -1, -1):
+        if obstacles[i].get("dynamic", "") == id:
+            obstacles.remove_at(i)
+    var from_pose: String = dynamic_poses[id]
+    dynamic_poses[id] = pose
+    var at = d["poses"][pose]
+    if at != null:
+        var footprint := Footprints.cells(d["shape"], d["size"], d["rotation"])
+        var cells := Footprints.placed(footprint, at)
+        blocked_cells.append_array(cells)
+        obstacles.append({"shape": d["shape"], "role": d["role"], "at": at, "footprint": footprint, "cells": cells, "dynamic": id})
+    dynamic_log.append({"id": id, "pose": pose, "from": from_pose, "time": time})
+    _refresh_dynamic_node(id, from_pose)
+    if announce:
+        dynamic_changed.emit([id])
+    return true
+
+# Fires every dynamic event whose trigger is met (see Dynamics for the context). An
+# event that is due but blocked waits and is tried again every call. Returns the ids
+# that changed. Sends one dynamic_changed for the batch.
+var _dynamic_waiting: Dictionary = {}
+
+func evaluate_dynamics(context: Dictionary, occupied: Array[Vector2i]) -> Array:
+    var changed: Array = []
+    for d in scenario_definition.get("dynamic", []):
+        var events: Array = d["events"]
+        for i in events.size():
+            var event: Dictionary = events[i]
+            var key := "%s:%d" % [d["id"], i]
+            if _dynamic_fired.has(key) and not Dynamics.repeats(event):
+                continue
+            var due: bool = _dynamic_waiting.has(key) or Dynamics.trigger_met(event["trigger"], context)
+            if not due:
+                continue
+            var target := Dynamics.target_pose(d, event, dynamic_poses[d["id"]])
+            if target == dynamic_poses[d["id"]]:
+                _dynamic_fired[key] = true
+                _dynamic_waiting.erase(key)
+                continue
+            if set_dynamic_pose(d["id"], target, occupied, float(context.get("time", 0.0)), false):
+                _dynamic_fired[key] = true
+                _dynamic_waiting.erase(key)
+                changed.append(d["id"])
+            else:
+                if not _dynamic_waiting.has(key):
+                    dynamic_deferred += 1
+                _dynamic_waiting[key] = true
+    if not changed.is_empty():
+        dynamic_changed.emit(changed)
+    return changed
+
+# Puts every dynamic obstacle back in the pose it starts in and forgets which events
+# fired (R does this). Returns true if anything changed. Nothing can be in the way:
+# the swarm is being put back at the start at the same time.
+func reset_dynamics() -> bool:
+    var changed := false
+    _dynamic_fired = {}
+    _dynamic_waiting = {}
+    for d in scenario_definition.get("dynamic", []):
+        if dynamic_poses.get(d["id"], "") != d["initial"]:
+            if set_dynamic_pose(d["id"], d["initial"], [], 0.0, false):
+                changed = true
+    dynamic_log = []
+    dynamic_deferred = 0
+    return changed
+
+# ---- Spawning ----
 # Creates one visible obstacle (with its leftover collider) for every obstacle of
 # the final layout. Any obstacle spawned earlier is removed first, so calling this
 # again never leaves duplicates.
@@ -564,11 +714,49 @@ func _spawn_obstacles() -> void:
             remove_child(node)
             node.queue_free()
     _obstacle_nodes.clear()
+    _dynamic_nodes.clear()
 
     for entry in obstacles:
-        var obstacle := OBSTACLE_SCENE.instantiate()
-        # An obstacle draws from the top-left pixel of its bounding box.
-        obstacle.position = Vector2(entry["at"]) * cell_size
-        obstacle.configure(entry["shape"], entry["footprint"], cell_size)
-        add_child(obstacle)
-        _obstacle_nodes.append(obstacle)
+        var node := _make_obstacle_node(entry)
+        _obstacle_nodes.append(node)
+        if entry.has("dynamic"):
+            _dynamic_nodes[entry["dynamic"]] = node
+
+func _make_obstacle_node(entry: Dictionary) -> Node:
+    var obstacle := OBSTACLE_SCENE.instantiate()
+    # An obstacle draws from the top-left pixel of its bounding box.
+    obstacle.position = Vector2(entry["at"]) * cell_size
+    obstacle.configure(entry["shape"], entry["footprint"], cell_size)
+    obstacle.role = entry.get("role", "")
+    add_child(obstacle)
+    return obstacle
+
+# After a dynamic obstacle changed: replace its node and highlight the change. If it
+# disappeared, a fading outline (a ghost, not an obstacle) marks where it was.
+func _refresh_dynamic_node(id: String, from_pose: String) -> void:
+    if not is_node_ready():
+        return
+    if _dynamic_nodes.has(id):
+        var old: Node = _dynamic_nodes[id]
+        _obstacle_nodes.erase(old)
+        _dynamic_nodes.erase(id)
+        if is_instance_valid(old):
+            remove_child(old)
+            old.queue_free()
+    var now: Array = obstacles.filter(func(e): return e.get("dynamic", "") == id)
+    if not now.is_empty():
+        var node := _make_obstacle_node(now[0])
+        _obstacle_nodes.append(node)
+        _dynamic_nodes[id] = node
+        node.flash()
+        return
+    # It is gone: leave a fading outline of the pose it had.
+    var d := _dynamic_definition(id)
+    var was = d["poses"].get(from_pose)
+    if was != null:
+        var ghost := OBSTACLE_SCENE.instantiate()
+        ghost.position = Vector2(was) * cell_size
+        ghost.configure(d["shape"], Footprints.cells(d["shape"], d["size"], d["rotation"]), cell_size)
+        ghost.ghost = true
+        add_child(ghost)
+        ghost.flash()
