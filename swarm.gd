@@ -20,6 +20,11 @@ extends Node2D
 # another visually. The group decision is only committed once ALL Motes have
 # arrived, and the next decision waits for that.
 #
+# Scale: the swarm has `swarm_size` Motes (3 to 8, default 5). Up to
+# `exact_search_max` Motes the best arrangement is found by trying every
+# combination (exact). Above that a faster beam search with a polish pass is used
+# (see _scalable_arrangement).
+#
 # Decision making: a small finite-state controller (SwarmState) decides what the
 # swarm is doing and which input is accepted. When Space is pressed the swarm
 # PLANS: it first tries the FLEXIBLE formation. If no route exists for it, it
@@ -89,31 +94,42 @@ const MOTE_STEPS: Array[Vector2i] = [
 # still cannot, it gives up (STALLED) instead of shuffling forever.
 const MAX_REGROUP_STEPS := 12
 
+# Marks "no separate score center" for _best_arrangement.
+const NO_SCORE_CENTER := Vector2i(-100000, -100000)
+
 # ---- Formation modes ----
 # FLEXIBLE: the default loose swarm. It spreads out (gap 2), may stand up to
 #   `cohesion_radius` steps from the center, and when PLANNING it needs at least
 #   FLEXIBLE_MIN_OPEN free cells in the 3 x 3 block around the center, so it
 #   will not be routed through a 1-wide corridor.
 # COMPACT: a tight cluster (gap 1). Planning only needs three free cells within
-#   COMPACT_RADIUS of the center, so it fits narrow passages, and "is compact"
-#   means every Mote is within COMPACT_RADIUS. While travelling, a Mote may trail
-#   up to COMPACT_TRAVEL_RADIUS steps behind the center, so a line of Motes can
-#   follow its leader around a corner one step at a time.
-# BRIDGE: a straight, contiguous line of Motes along the crossing direction. It
+#   a radius of the center that holds a straight line of the swarm (so it fits a
+#   1-wide corridor), and "is compact" means every Mote is within the smallest
+#   radius that holds the swarm at that spot. While travelling, a Mote may trail
+#   one step farther behind the center, so a line of Motes can follow its
+#   leader around a corner one step at a time.
+# BRIDGE: (a deliberate 2D grid abstraction, not a physics simulation of a real
+#   bridge: see World.bridge_line_valid) a straight, contiguous line of Motes along the crossing direction. It
 #   may stand over hazard cells as long as at least one Mote is on solid ground
 #   (World.bridge_line_valid), so it can cross a gap of W cells with W + 1 Motes.
 #   The whole line moves one cell at a time. It is only used when the world has
 #   a hazard strip and neither FLEXIBLE nor COMPACT can reach the goal.
 enum FormationMode { FLEXIBLE, COMPACT, BRIDGE }
 
+# COMPACT radii depend on the swarm size (see _compact_plan_radius and
+# _compact_radius_at). COMPACT_RADIUS is the smallest one.
 const COMPACT_RADIUS := 1
-const COMPACT_TRAVEL_RADIUS := 2
 const COMPACT_GAP := 1
 
 # COMPACT mode only: penalty for each Mote outside the COMPACT_RADIUS zone around
 # the center. It is larger than the movement and wall terms, so compactness wins
 # whenever it is possible and cannot be lost to a tie-break.
 const COMPACT_PULL := 10
+
+# For COMPACT swarms with more Motes than this, the spacing term only discourages
+# crowding, never stretching. A long swarm has to stretch into a line to pass a
+# narrow corridor, and a two-sided term would punish exactly that.
+const SPACING_TWO_SIDED_MAX := 4
 const FLEXIBLE_MIN_OPEN := 6
 
 # ---- Finite-state controller ----
@@ -125,7 +141,9 @@ const FLEXIBLE_MIN_OPEN := 6
 #   SUCCESS        reached the goal; arrow keys and Space accepted
 #   NO_PATH        no strategy found a route; the arrangement is preserved
 #   STALLED        could not continue; the arrangement is preserved
-# R cancels every state and restores the starting swarm.
+#   SPAWN_FAILED   the requested number of Motes does not fit at the start (or is
+#                  outside the supported range); no Motes exist, all input ignored
+# R cancels every state and restores the starting swarm (and checks the spawn again).
 enum SwarmState {
     IDLE,
     MANUAL,
@@ -134,22 +152,70 @@ enum SwarmState {
     NAVIGATING,
     SUCCESS,
     NO_PATH,
-    STALLED
+    STALLED,
+    SPAWN_FAILED
 }
 
 # How long PLANNING lasts, in seconds, so the status can be read. The planner
 # itself is instant.
 const PLANNING_PAUSE := 0.4
 
-# If reconfiguring has not finished after this many steps it gives up.
+# If reconfiguring has not finished after this many steps it gives up. Each Mote
+# beyond three adds a few steps to the limit (see _reconfig_limit).
 const MAX_RECONFIG_STEPS := 12
+
+# ---- Swarm size and the starting arrangement ----
+const SWARM_MIN := 3
+const SWARM_MAX := 8
+
+# The starting arrangement takes the first `swarm_size` offsets of this list,
+# around World.start_cell. 3 Motes: a line. 4: a T. 5: a plus-shaped cross.
+# 6 to 8: it grows into a rounded 3 x 3 cluster.
+const SPAWN_PATTERN: Array[Vector2i] = [
+    Vector2i(-1, 0),
+    Vector2i(0, 0),
+    Vector2i(1, 0),
+    Vector2i(0, -1),
+    Vector2i(0, 1),
+    Vector2i(-1, 1),
+    Vector2i(1, 1),
+    Vector2i(-1, -1)
+]
+
+# If the pattern does not fit around the start (a wall is in the way), the swarm
+# takes the closest free cells within this many steps of the start instead.
+const SPAWN_SEARCH_RADIUS := 2
+
+# One soft accent per Mote (ring color), so a bigger swarm can be told apart.
+# Subtle on purpose: the fill color still shows the state.
+const ACCENT_COLORS: Array[Color] = [
+    Color("#FFB3C7"),
+    Color("#A8F0C6"),
+    Color("#C9B8FF"),
+    Color("#FFD0A6"),
+    Color("#A6DCFF"),
+    Color("#FFF0A0"),
+    Color("#FF9E9E"),
+    Color("#9EF0E8")
+]
+
+# Staggered starts: the whole stagger of one step never exceeds this many
+# seconds, so a big swarm does not become slow.
+const MAX_STAGGER_TOTAL := 0.12
+
+# ---- Scalable assignment limits ----
+# The beam search keeps this many partial arrangements per level, and the polish
+# pass runs at most POLISH_PASSES sweeps. Both keep the cost bounded. A wider beam
+# finds better arrangements but costs more (width 1 is plain greedy).
+const BEAM_WIDTH := 60
+const POLISH_PASSES := 4
 
 # BRIDGE: how far from the group center a start line is searched, how many extra
 # cells (beyond cohesion_radius) the Motes may use while gathering into the line,
 # and how many Motes are tried when explaining "not enough Motes".
 const BRIDGE_START_SEARCH_RADIUS := 2
 const BRIDGE_GATHER_EXTRA := 2
-const BRIDGE_MAX_MOTES_CHECK := 8
+const BRIDGE_MAX_MOTES_CHECK := 10
 
 # How far (in steps through free cells) a FLEXIBLE Mote may be from the group
 # center. Larger = looser, more varied arrangements. Smaller = tighter cluster.
@@ -166,15 +232,22 @@ const BRIDGE_MAX_MOTES_CHECK := 8
 # faster; lower it for a slower, softer glide.
 @export var glide_speed_scale := 1.6
 
-# Where the Motes stand at the start and after R, as offsets from World.start_cell.
-# Used ONLY for that starting arrangement. They are not a formation: once the
-# swarm moves, the Motes are free to take other cells. The number of offsets is
-# the number of Motes.
-@export var spawn_offsets: Array[Vector2i] = [
-    Vector2i(-1, 0),
-    Vector2i(0, 0),
-    Vector2i(1, 0)
-]
+# How many Motes the swarm has. Supported: SWARM_MIN to SWARM_MAX (3 to 8). A
+# value outside that range is not clamped: the swarm shows SPAWN FAILED. The
+# default is 5, a small plus-shaped cross.
+@export var swarm_size := 5:
+    set = _set_swarm_size
+
+# Optional custom starting arrangement, as offsets from World.start_cell. Leave
+# it empty to use the built-in pattern (SPAWN_PATTERN). If set, it must have
+# exactly `swarm_size` entries. Used ONLY for the starting arrangement and after
+# R. It is not a formation: once the swarm moves, the Motes take other cells.
+@export var spawn_offsets: Array[Vector2i] = []
+
+# Up to this many Motes the arrangement search is exact (it tries every
+# combination). Above it the faster scalable method is used. Set it to 0 to force
+# the scalable method for any size.
+@export var exact_search_max := 4
 
 var motes: Array[Node2D] = []
 
@@ -221,6 +294,11 @@ var bridge_targets: Array[Vector2i] = []
 var planning_time_left := 0.0
 var reconfig_steps := 0
 
+# True while the Motes, now back on solid ground after crossing a hazard, are
+# reorganizing from the bridge line into a FLEXIBLE or COMPACT formation around
+# the goal. GOAL REACHED is only shown once that formation has settled.
+var finishing_bridge := false
+
 # The group route, as CENTER cells. `route` holds the centers still to visit
 # AFTER `route_start`; `route_index` is the next one. route_start is kept so the
 # whole route can be drawn.
@@ -234,59 +312,149 @@ var navigate_requested := false
 
 var pathfinder
 var status_label: Label
+var count_label: Label
+
+# Why the spawn failed, or "" if it did not (see _plan_spawn).
+var spawn_problem := ""
+
+# For the BRIDGE gathering: which line cell each Mote is heading for (same order
+# as `motes`). Fixed when the bridge is planned.
+var bridge_assignment: Array[Vector2i] = []
 
 @onready var world: Node2D = $"../World"
 
 func _ready() -> void:
     pathfinder = Pathfinder.new(world)
 
-    if spawn_offsets.size() > 4:
-        push_warning("Swarm: the arrangement search tries every combination and is meant for 4 Motes or fewer.")
-
-    for offset in spawn_offsets:
-        var mote: Node2D = MOTE_SCENE.instantiate()
-        mote.setup(world)
-        mote.speed *= glide_speed_scale
-        add_child(mote)
-        motes.append(mote)
-        mote_cells.append(Vector2i.ZERO)
-
-    # Small status text in the free strip below the grid.
+    # Small status text in the free strip below the grid, and the swarm count
+    # at the right-hand end of the same strip.
     status_label = Label.new()
-    status_label.position = Vector2(8, 624)
     status_label.add_theme_font_size_override("font_size", 14)
     add_child(status_label)
 
-    if not _spawn_is_valid():
-        push_warning("Swarm: spawn_offsets do not give every Mote its own free cell near start_cell %s." % world.start_cell)
+    count_label = Label.new()
+    count_label.size = Vector2(1136, 20)
+    count_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+    count_label.add_theme_font_size_override("font_size", 14)
+    add_child(count_label)
 
-    # A changed layout makes any plan and any Mote position suspect: start over.
-    world.layout_changed.connect(reset_formation)
+    _place_labels()
+
+    # A changed layout makes any plan and any Mote position suspect: start over
+    # (this also checks again that the swarm fits at the start).
+    world.layout_changed.connect(_on_layout_changed)
 
     reset_formation()
 
-# The starting arrangement must be all-different free cells inside the start
-# center's cohesion region.
-func _spawn_is_valid() -> bool:
+# The grid can change size while the game runs (demo_large_map). The labels sit in
+# the free strip just below the grid, wherever its bottom edge is.
+func _place_labels() -> void:
+    var strip_top: float = world.rows * world.cell_size
+    status_label.position = Vector2(8, strip_top)
+    count_label.position = Vector2(8, strip_top)
+
+func _on_layout_changed() -> void:
+    _place_labels()
+    reset_formation()
+
+# A cell is CELL_SIZE_DESIGN px on the default map. Sizes drawn here (link and route
+# widths) were designed for that and scale with the real cell size.
+const CELL_SIZE_DESIGN := 48.0
+
+func _cell_scale() -> float:
+    return world.cell_size / CELL_SIZE_DESIGN
+
+func _set_swarm_size(value: int) -> void:
+    if value == swarm_size:
+        return
+    swarm_size = value
+    # Before the node is ready, _ready's reset_formation handles it.
+    if is_node_ready():
+        reset_formation()
+
+# ---------- Spawning ----------
+
+# The starting cells for `swarm_size` Motes (same order as `motes`), or an empty
+# array with `spawn_problem` set to the reason. It never changes the requested
+# number and never produces overlapping, blocked, hazard or disconnected Motes.
+func _plan_spawn() -> Array[Vector2i]:
+    spawn_problem = ""
+    var none: Array[Vector2i] = []
+
+    if swarm_size < SWARM_MIN or swarm_size > SWARM_MAX:
+        spawn_problem = "swarm size %d is outside the supported range %d to %d" % [swarm_size, SWARM_MIN, SWARM_MAX]
+        return none
+
+    var wanted: Array[Vector2i] = []
+    if spawn_offsets.is_empty():
+        for k in swarm_size:
+            wanted.append(world.start_cell + SPAWN_PATTERN[k])
+    else:
+        if spawn_offsets.size() != swarm_size:
+            spawn_problem = "spawn_offsets has %d entries but swarm_size is %d" % [spawn_offsets.size(), swarm_size]
+            return none
+        for offset in spawn_offsets:
+            wanted.append(world.start_cell + offset)
+
+    if _spawn_cells_ok(wanted):
+        return wanted
+
+    # The built-in pattern may hit a wall: take the closest free cells instead.
+    var near: Array[Vector2i] = world.cells_near(world.start_cell, SPAWN_SEARCH_RADIUS)
+    if spawn_offsets.is_empty() and near.size() >= swarm_size:
+        var closest: Array[Vector2i] = []
+        for k in swarm_size:
+            closest.append(near[k])
+        if _spawn_cells_ok(closest):
+            return closest
+
+    spawn_problem = "%d Motes do not fit around the start cell %s (only %d free cells within %d steps)" % [
+        swarm_size, world.start_cell, near.size(), SPAWN_SEARCH_RADIUS]
+    return none
+
+# Every cell free ground, all different, inside the start's cohesion region, and
+# the Motes connected as one group.
+func _spawn_cells_ok(cells: Array[Vector2i]) -> bool:
     var region: Array[Vector2i] = world.cells_near(world.start_cell, cohesion_radius)
     var seen := {}
-    for cell in _spawn_cells():
-        if not region.has(cell) or seen.has(cell):
+    for cell in cells:
+        if not world.is_free(cell) or not region.has(cell) or seen.has(cell):
             return false
         seen[cell] = true
-    return true
+    return _is_linked(cells)
 
-func _spawn_cells() -> Array[Vector2i]:
-    var cells: Array[Vector2i] = []
-    for offset in spawn_offsets:
-        cells.append(world.start_cell + offset)
-    return cells
+# Makes exactly `count` Motes exist (replacing them if the count changed), each
+# with its own accent color.
+func _ensure_motes(count: int) -> void:
+    if motes.size() == count:
+        # Same Motes, but the cells may have changed size (demo_large_map).
+        for mote in motes:
+            mote.set_cell_scale(world.cell_size)
+        return
+    _remove_all_motes()
+    for i in count:
+        var mote: Node2D = MOTE_SCENE.instantiate()
+        mote.setup(world)
+        mote.speed *= glide_speed_scale
+        mote.accent_color = ACCENT_COLORS[i % ACCENT_COLORS.size()]
+        add_child(mote)
+        motes.append(mote)
+
+func _remove_all_motes() -> void:
+    for mote in motes:
+        remove_child(mote)
+        mote.queue_free()
+    motes.clear()
 
 # ---------- Per-frame control ----------
 
 func _physics_process(delta: float) -> void:
     if Input.is_action_just_pressed("reset"):
         reset_formation()
+        return
+
+    # With no Motes there is nothing to simulate; only R (above) does anything.
+    if state == SwarmState.SPAWN_FAILED:
         return
 
     # Space only counts in states that accept input (not while planning,
@@ -313,18 +481,14 @@ func _accepts_input() -> bool:
 
 # Puts the swarm back at its starting arrangement, FLEXIBLE and IDLE, with no
 # move pending. It cancels every state: planning, reconfiguring and navigating.
+# It also checks again that `swarm_size` Motes fit at the start: if they do not,
+# no Motes are created and the state is SPAWN_FAILED with the reason.
 # Works even if a move is in progress.
 func reset_formation() -> void:
     moving = false
     anchor_cell = world.start_cell
     pending_anchor = anchor_cell
     heading = Vector2i.RIGHT
-    mote_cells = _spawn_cells()
-    pending_cells = mote_cells.duplicate()
-    for i in motes.size():
-        motes[i].place_at(world.cell_to_world(mote_cells[i]))
-    # The start arrangement is the intended look, so don't reshuffle it until
-    # the swarm actually moves.
     settled = true
     regroup_steps = 0
     reconfig_steps = 0
@@ -333,7 +497,28 @@ func reset_formation() -> void:
     formation_mode = FormationMode.FLEXIBLE
     strategy_name = ""
     bridge_targets.clear()
+    bridge_assignment.clear()
+    finishing_bridge = false
     _clear_route()
+
+    var spawn_cells := _plan_spawn()
+    if spawn_problem != "":
+        _remove_all_motes()
+        mote_cells.clear()
+        pending_cells.clear()
+        status_note = spawn_problem
+        _set_state(SwarmState.SPAWN_FAILED)
+        print("Swarm: SPAWN FAILED - %s." % spawn_problem)
+        queue_redraw()
+        return
+
+    _ensure_motes(swarm_size)
+    mote_cells = spawn_cells
+    pending_cells = mote_cells.duplicate()
+    for i in motes.size():
+        motes[i].place_at(world.cell_to_world(mote_cells[i]))
+    # The start arrangement is the intended look, so it is not reshuffled until
+    # the swarm actually moves.
     _set_state(SwarmState.IDLE)
     queue_redraw()
 
@@ -364,6 +549,9 @@ func _advance_move(delta: float) -> void:
 # Called whenever every Mote is exactly on a cell center. Decides the group's
 # next step and returns true if any Mote started to glide.
 func _choose_next_move() -> bool:
+    if state == SwarmState.SPAWN_FAILED:
+        return false
+
     # A Space press starts planning, but only from a state that accepts input.
     if navigate_requested:
         navigate_requested = false
@@ -422,11 +610,17 @@ func _choose_next_move() -> bool:
         # A bridge line never tidies itself: it only ever moves as a whole.
         # Settling is free of movement cost. It only moves a Mote when that
         # strictly improves the score, so it ends as soon as nothing improves.
-        var arrangement := _best_arrangement(anchor_cell, heading, 0)
+        # If the advance was refused because Motes lag too far behind (not because
+        # the next center is blocked), catch up toward that next center. The hard
+        # rules still belong to the current center, so this is as safe as before.
+        var catch_up_center := anchor_cell
+        if wants_advance and world.is_free(desired):
+            catch_up_center = desired
+        var arrangement := _best_arrangement(anchor_cell, heading, 0, false, catch_up_center)
         if not arrangement.is_empty() and arrangement != mote_cells:
             if wants_advance:
                 regroup_steps += 1
-                if regroup_steps > MAX_REGROUP_STEPS:
+                if regroup_steps > _regroup_limit():
                     _fail(SwarmState.STALLED, "the Motes could not keep up with the route")
                     return false
             return _begin_step(anchor_cell, heading, arrangement)
@@ -436,6 +630,10 @@ func _choose_next_move() -> bool:
     if state == SwarmState.NAVIGATING:
         if wants_advance:
             _fail(SwarmState.STALLED, "the Motes could not keep up with the route")
+        elif formation_mode == FormationMode.BRIDGE:
+            # The bridge line has arrived. It is not the final formation: leave
+            # the straight line and settle into a FLEXIBLE or COMPACT group.
+            return _finish_bridge()
         else:
             _set_state(SwarmState.SUCCESS)
             print("Swarm: GOAL REACHED, center at %s, Motes at %s." % [anchor_cell, mote_cells])
@@ -479,7 +677,8 @@ func _begin_step(new_anchor: Vector2i, new_heading: Vector2i, new_cells: Array[V
 
 func _set_state(new_state: SwarmState) -> void:
     state = new_state
-    if new_state != SwarmState.NO_PATH and new_state != SwarmState.STALLED:
+    if new_state != SwarmState.NO_PATH and new_state != SwarmState.STALLED \
+            and new_state != SwarmState.SPAWN_FAILED:
         status_note = ""
     _update_status()
 
@@ -507,6 +706,8 @@ func _status_text() -> String:
             text = "NO PATH"
         SwarmState.STALLED:
             text = "STALLED"
+        SwarmState.SPAWN_FAILED:
+            text = "SPAWN FAILED"
     if status_note != "":
         text += ": " + status_note
     return text
@@ -518,9 +719,24 @@ func _update_status() -> void:
     var color := STATUS_COLOR
     if state == SwarmState.SUCCESS:
         color = STATUS_GOOD_COLOR
-    elif state == SwarmState.NO_PATH or state == SwarmState.STALLED:
+    elif state == SwarmState.NO_PATH or state == SwarmState.STALLED or state == SwarmState.SPAWN_FAILED:
         color = STATUS_BAD_COLOR
     status_label.add_theme_color_override("font_color", color)
+
+    # The swarm count and the formation mode, small and always visible.
+    if count_label != null:
+        count_label.text = _count_text()
+        count_label.add_theme_color_override("font_color", STATUS_BAD_COLOR if state == SwarmState.SPAWN_FAILED else STATUS_COLOR)
+
+func _count_text() -> String:
+    if state == SwarmState.SPAWN_FAILED:
+        return "%d MOTES REQUESTED" % swarm_size
+    var mode_name := "FLEXIBLE"
+    if formation_mode == FormationMode.COMPACT:
+        mode_name = "COMPACT"
+    elif formation_mode == FormationMode.BRIDGE:
+        mode_name = "BRIDGE"
+    return "%d MOTES  %s" % [motes.size(), mode_name]
 
 # Enters NO_PATH or STALLED. Nothing moves: `settled` is set so the swarm does
 # not tidy its arrangement either, and the current safe arrangement is kept.
@@ -571,7 +787,7 @@ func _run_planner() -> void:
     print("Swarm planner: no FLEXIBLE route (%d cells explored). Trying COMPACT." % flexible_explored)
 
     # Strategy 2: COMPACT. Can the Motes even gather around the current center?
-    if not world.cluster_fits(anchor_cell, count, COMPACT_RADIUS):
+    if not world.cluster_fits(anchor_cell, count, _compact_plan_radius()):
         var no_fit := "no flexible route, and a compact group does not fit around %s" % anchor_cell
         if world.has_hazards():
             _try_bridge(no_fit)
@@ -580,7 +796,7 @@ func _run_planner() -> void:
         return
 
     var compact_route: Array[Vector2i] = pathfinder.find_group_path(
-        anchor_cell, world.goal_cell, count, COMPACT_RADIUS)
+        anchor_cell, world.goal_cell, count, _compact_plan_radius())
     compact_explored = pathfinder.explored_count
     if not pathfinder.path_found:
         var no_route := "no flexible route (%d explored) and no compact route (%d explored)" % [
@@ -629,42 +845,85 @@ func _clear_route() -> void:
 
 # ---------- Reconfiguring ----------
 
-# One step of gathering into the COMPACT formation or the BRIDGE line, using
-# ordinary one-cell Mote steps (staggered glides, unique cells, never blocked,
-# hazard or out of bounds). Moving is free here, so lagging Motes always close
-# up; it ends when no step improves the arrangement. Then the swarm checks that
-# the formation really exists.
+# One step of gathering into the COMPACT formation, the BRIDGE line, or (after a
+# bridge crossing) the final FLEXIBLE or COMPACT formation, using ordinary
+# one-cell Mote steps (staggered glides, unique cells, never blocked, hazard or out
+# of bounds). Moving is free here, so lagging Motes always close up; it ends when
+# no step improves the arrangement. Then the swarm checks that the formation
+# really exists.
 func _reconfigure_step() -> bool:
     var is_bridge := formation_mode == FormationMode.BRIDGE
-    var formation_name := "bridge" if is_bridge else "compact"
+    var formation_name := "bridge"
+    if not is_bridge:
+        formation_name = "compact" if formation_mode == FormationMode.COMPACT else "flexible"
 
     var arrangement := _best_arrangement(anchor_cell, heading, 0)
     if not arrangement.is_empty() and arrangement != mote_cells:
         reconfig_steps += 1
-        if reconfig_steps > MAX_RECONFIG_STEPS:
+        if reconfig_steps > _reconfig_limit():
             _fail(SwarmState.STALLED, "reconfiguration into a %s formation did not finish" % formation_name)
             return false
         return _begin_step(anchor_cell, heading, arrangement)
 
-    var ready := _is_bridge_formed() if is_bridge else _is_compact(mote_cells, anchor_cell)
-    if ready:
-        if is_bridge:
-            anchor_cell = bridge_front    # the line's front cell is now the center
-        _set_state(SwarmState.NAVIGATING)
-        print("Swarm planner: %s formation ready. Navigating." % formation_name)
-        return _choose_next_move()
+    var ready := false
+    if is_bridge:
+        ready = _is_bridge_formed()
+    elif formation_mode == FormationMode.COMPACT:
+        ready = _is_compact(mote_cells, anchor_cell)
+    else:
+        ready = _is_flexible_formed()
 
-    _fail(SwarmState.STALLED, "the Motes could not gather into a %s formation" % formation_name)
-    return false
+    if not ready:
+        _fail(SwarmState.STALLED, "the Motes could not gather into a %s formation" % formation_name)
+        return false
 
-# True if every Mote is within COMPACT_RADIUS steps of the center (and so the
+    if finishing_bridge:
+        # The final formation around the goal has settled: the mission is done.
+        finishing_bridge = false
+        _set_state(SwarmState.SUCCESS)
+        print("Swarm: GOAL REACHED, final %s formation around %s, Motes at %s." % [formation_name.to_upper(), anchor_cell, mote_cells])
+        return false
+
+    if is_bridge:
+        anchor_cell = bridge_front    # the line's front cell is now the center
+    _set_state(SwarmState.NAVIGATING)
+    print("Swarm planner: %s formation ready. Navigating." % formation_name)
+    return _choose_next_move()
+
+# True if the Motes make a valid FLEXIBLE group around the center: every Mote on
+# free ground inside the cohesion radius, and connected.
+func _is_flexible_formed() -> bool:
+    var near: Array[Vector2i] = world.cells_near(anchor_cell, cohesion_radius)
+    for cell in mote_cells:
+        if not near.has(cell):
+            return false
+    return _is_linked(mote_cells)
+
+# True if every Mote is within the compact radius of the center (and so the
 # group is one tight cluster).
 func _is_compact(cells: Array[Vector2i], center: Vector2i) -> bool:
-    var near: Array[Vector2i] = world.cells_near(center, COMPACT_RADIUS)
+    var near: Array[Vector2i] = world.cells_near(center, _compact_radius_at(center))
     for cell in cells:
         if not near.has(cell):
             return false
     return _is_linked(cells)
+
+# The largest radius a COMPACT swarm may need: a straight line of N Motes reaches
+# N / 2 steps from its middle, so a compact swarm can pass a 1-wide corridor.
+# For 3 Motes this is 1.
+func _compact_plan_radius() -> int:
+    return max(COMPACT_RADIUS, motes.size() / 2)
+
+# How tight "compact" is at this center: the smallest radius whose free cells can
+# hold the whole swarm (more room around the center = a tighter cluster), never
+# more than the planning radius. On open ground 3 to 5 Motes need radius 1 and
+# 6 to 8 Motes radius 2. In a 1-wide corridor it is the length of the line.
+func _compact_radius_at(center: Vector2i) -> int:
+    var limit := _compact_plan_radius()
+    for r in range(COMPACT_RADIUS, limit + 1):
+        if world.cells_near(center, r).size() >= motes.size():
+            return r
+    return limit
 
 # ---------- Strategy 3: BRIDGE ----------
 
@@ -686,6 +945,13 @@ func _try_bridge(earlier_reasons: String) -> void:
         var bridge_route: Array[Vector2i] = pathfinder.find_bridge_path(front, world.goal_cell, direction, count)
         bridge_explored = pathfinder.explored_count
         if pathfinder.path_found:
+            # After crossing, the whole line must be back on solid ground so that it
+            # can leave the straight line. If the ground beyond the hazard is too
+            # short for the line, refuse now, before anything moves.
+            var final_front := bridge_route[-1] if not bridge_route.is_empty() else front
+            if not _line_all_ground(final_front, direction, count):
+                _fail(SwarmState.NO_PATH, "%s, and a bridge line of %d Motes cannot end completely on solid ground beyond the hazard (not enough room)" % [earlier_reasons, count])
+                return
             _start_bridging(front, direction, bridge_route)
             return
 
@@ -726,7 +992,11 @@ func _bridge_start_fronts(direction: Vector2i, count: int) -> Array[Vector2i]:
         var already_formed := _same_cells(cells, mote_cells)
         if not all_ground and not already_formed:
             continue    # the Motes cannot walk onto hazard cells to form it
-        scored.append([_min_assignment_cost(mote_cells, cells, 0, 0), order, front])
+        var assignment := _assign_to_line(mote_cells, cells, direction)
+        var travel := 0
+        for k in assignment.size():
+            travel += (mote_cells[k] - assignment[k]).length_squared()
+        scored.append([travel, order, front])
 
     scored.sort_custom(func(a: Array, b: Array) -> bool:
         return a[0] < b[0] or (a[0] == b[0] and a[1] < b[1]))
@@ -783,6 +1053,7 @@ func _start_bridging(front: Vector2i, direction: Vector2i, bridge_route: Array[V
     bridge_front = front
     var line_cells: Array[Vector2i] = world.bridge_line_cells(front, direction, motes.size())
     bridge_targets = line_cells
+    bridge_assignment = _assign_to_line(mote_cells, line_cells, direction)
     route = bridge_route
     route_index = 0
     route_start = front
@@ -800,6 +1071,85 @@ func _start_bridging(front: Vector2i, direction: Vector2i, bridge_route: Array[V
         _set_state(SwarmState.RECONFIGURING)
         print("Swarm planner: forming the bridge line %s." % [bridge_targets])
     queue_redraw()
+
+# Which line cell each Mote heads for. Motes and line cells are both put in order
+# along the line's direction (ties: sideways position, then Mote order) and paired
+# in that order. That keeps the paths from crossing and is cheap for any swarm size.
+func _assign_to_line(cells: Array[Vector2i], targets: Array[Vector2i], direction: Vector2i) -> Array[Vector2i]:
+    var sideways := Vector2i(-direction.y, direction.x)
+    var order: Array[int] = []
+    for i in cells.size():
+        order.append(i)
+    order.sort_custom(func(a: int, b: int) -> bool:
+        var pa := cells[a].x * direction.x + cells[a].y * direction.y
+        var pb := cells[b].x * direction.x + cells[b].y * direction.y
+        if pa != pb:
+            return pa < pb
+        var sa := cells[a].x * sideways.x + cells[a].y * sideways.y
+        var sb := cells[b].x * sideways.x + cells[b].y * sideways.y
+        if sa != sb:
+            return sa < sb
+        return a < b)
+
+    var sorted_targets: Array[Vector2i] = targets.duplicate()
+    sorted_targets.sort_custom(func(a: Vector2i, b: Vector2i) -> bool:
+        return a.x * direction.x + a.y * direction.y < b.x * direction.x + b.y * direction.y)
+
+    var assignment: Array[Vector2i] = []
+    assignment.resize(cells.size())
+    for k in order.size():
+        assignment[order[k]] = sorted_targets[k]
+    return assignment
+
+# The bridge line has reached the end of its route. It must stay a straight line
+# while ANY Mote is over the hazard, but it is not the final formation. Once every
+# Mote is back on solid ground the swarm leaves the line, visibly and one cell at a
+# time (no teleporting):
+#   1. FLEXIBLE if a flexible group fits around the goal (the same rule the planner
+#      uses for FLEXIBLE routes),
+#   2. otherwise COMPACT if a compact group fits there,
+#   3. otherwise STALLED: nothing is forced, and the bridge line is kept as it is.
+# GOAL REACHED is shown only after the final formation has settled.
+func _finish_bridge() -> bool:
+    for cell in mote_cells:
+        if not world.is_free(cell):
+            _fail(SwarmState.STALLED, "the bridge line is still over the hazard, so it cannot leave the line")
+            return false
+
+    var goal: Vector2i = world.goal_cell
+    var count := motes.size()
+    var final_mode: FormationMode
+    if world.cluster_fits(goal, count, cohesion_radius) and world.free_cells_around(goal) >= FLEXIBLE_MIN_OPEN:
+        final_mode = FormationMode.FLEXIBLE
+    elif world.cluster_fits(goal, count, _compact_plan_radius()):
+        final_mode = FormationMode.COMPACT
+    else:
+        _fail(SwarmState.STALLED, "no flexible or compact formation of %d Motes fits around the goal %s, so the bridge line is kept" % [count, goal])
+        return false
+
+    formation_mode = final_mode
+    bridge_targets.clear()
+    bridge_assignment.clear()
+    anchor_cell = goal
+    pending_anchor = goal
+    heading = bridge_direction
+    reconfig_steps = 0
+    settled = false
+    finishing_bridge = true
+    _set_state(SwarmState.RECONFIGURING)
+    print("Swarm planner: the bridge line is back on solid ground. Reconfiguring into a %s formation around the goal." % (
+        "FLEXIBLE" if final_mode == FormationMode.FLEXIBLE else "COMPACT"))
+    queue_redraw()
+    return _reconfigure_step()
+
+# True if every cell of the straight line (front cell, direction, count) is solid
+# ground, none of it over the hazard.
+func _line_all_ground(front: Vector2i, direction: Vector2i, count: int) -> bool:
+    var cells: Array[Vector2i] = world.bridge_line_cells(front, direction, count)
+    for cell in cells:
+        if not world.is_free(cell):
+            return false
+    return true
 
 func _is_bridge_formed() -> bool:
     return _same_cells(bridge_targets, mote_cells)
@@ -823,16 +1173,24 @@ func _bridge_shift(step: Vector2i) -> Array[Vector2i]:
 # ---------- Formation mode rules ----------
 
 # The cohesion radius that is a HARD rule right now. COMPACT travel keeps every
-# Mote within COMPACT_TRAVEL_RADIUS steps of the center (tighter than FLEXIBLE).
+# Mote within one step more than the planning radius (tighter than FLEXIBLE).
 # While RECONFIGURING the wider flexible radius applies, so Motes that are
-# farther away can step inward.
+# farther away can step inward. A BRIDGE line can be long, so while gathering
+# into it the region grows with the number of Motes.
 func _hard_radius() -> int:
     if formation_mode == FormationMode.BRIDGE:
-        # Only used while gathering into the line, from wherever the Motes are.
-        return cohesion_radius + BRIDGE_GATHER_EXTRA
+        return cohesion_radius + BRIDGE_START_SEARCH_RADIUS + motes.size()
     if formation_mode == FormationMode.COMPACT and state != SwarmState.RECONFIGURING:
-        return COMPACT_TRAVEL_RADIUS
+        return _compact_plan_radius() + 1
     return cohesion_radius
+
+# Limits that grow a little with the swarm size: more Motes need more steps to
+# close up or to gather into a formation.
+func _regroup_limit() -> int:
+    return MAX_REGROUP_STEPS + 2 * max(0, motes.size() - 3)
+
+func _reconfig_limit() -> int:
+    return MAX_RECONFIG_STEPS + 2 * max(0, motes.size() - 3)
 
 func _ideal_gap() -> int:
     if formation_mode == FormationMode.FLEXIBLE:
@@ -858,6 +1216,14 @@ func _start_delays(new_cells: Array[Vector2i], new_heading: Vector2i) -> Array[f
         if new_cells[i] != mote_cells[i]:
             movers.append(i)
 
+    # A BRIDGE line that shifts sideways (across its own direction) moves all at
+    # once, so it stays one straight line on screen the whole time, also while it
+    # is over the hazard. Moving along its own direction keeps the stagger: the
+    # Motes then stay on one row.
+    if formation_mode == FormationMode.BRIDGE and state != SwarmState.RECONFIGURING \
+            and new_heading != bridge_direction and new_heading != -bridge_direction:
+        return delays
+
     movers.sort_custom(func(a: int, b: int) -> bool:
         var forward_a := new_cells[a].x * new_heading.x + new_cells[a].y * new_heading.y
         var forward_b := new_cells[b].x * new_heading.x + new_cells[b].y * new_heading.y
@@ -865,8 +1231,12 @@ func _start_delays(new_cells: Array[Vector2i], new_heading: Vector2i) -> Array[f
             return forward_a > forward_b
         return a < b)
 
+    # The whole stagger of a step is capped, so a big swarm stays quick.
+    var per_rank := stagger_delay
+    if movers.size() > 1:
+        per_rank = min(stagger_delay, MAX_STAGGER_TOTAL / float(movers.size() - 1))
     for rank in movers.size():
-        delays[movers[rank]] = rank * stagger_delay
+        delays[movers[rank]] = rank * per_rank
 
     # Enter-after-leave rule, repeated until nothing changes (chains of Motes).
     var changed := true
@@ -907,47 +1277,102 @@ func _start_delays(new_cells: Array[Vector2i], new_heading: Vector2i) -> Array[f
 #
 # The formation mode changes two things: the cohesion radius that is a hard rule
 # (see _hard_radius) and the comfortable gap between Motes (see _ideal_gap).
-func _best_arrangement(center: Vector2i, step_heading: Vector2i, move_cost: int = MOVE_COST, must_move: bool = false) -> Array[Vector2i]:
+func _best_arrangement(center: Vector2i, step_heading: Vector2i, move_cost: int = MOVE_COST, must_move: bool = false, score_center: Vector2i = NO_SCORE_CENTER) -> Array[Vector2i]:
     var result: Array[Vector2i] = []
-    var radius := _hard_radius()
-    if not world.cluster_fits(center, motes.size(), radius):
+    var context := _scoring_context(center, step_heading, move_cost, must_move, score_center)
+    if context.is_empty():
         return result
-
-    # The cells the swarm may use, each with its number of wall contacts.
-    var region := {}
-    for cell in world.cells_near(center, radius):
-        region[cell] = _wall_contacts(cell)
+    var region: Dictionary = context["region"]
+    var catch_up: Dictionary = context.get("catch_up", {})
 
     # What each Mote may do: stay or step, as long as it ends up in the region.
+    # Only after a bridge crossing, a Mote that is still OUTSIDE the region (the
+    # tail of a long line can end up farther from the goal than the region
+    # reaches) may also step to a free cell closer to the center, so it can walk in.
     var options: Array = []
     for i in motes.size():
         var cell_options: Array[Vector2i] = []
+        var outside := not catch_up.is_empty() and not region.has(mote_cells[i])
         for step in MOTE_STEPS:
             var cell := mote_cells[i] + step
             if region.has(cell):
+                cell_options.append(cell)
+            elif outside and catch_up.has(cell) and _cell_gap(cell, center) < _cell_gap(mote_cells[i], center):
                 cell_options.append(cell)
         if cell_options.is_empty():
             return result    # this Mote cannot get anywhere near the center
         options.append(cell_options)
 
-    # COMPACT mode: the cells that count as "compact" (within COMPACT_RADIUS).
-    var compact_zone := {}
-    if formation_mode == FormationMode.COMPACT:
-        for cell in world.cells_near(center, COMPACT_RADIUS):
-            compact_zone[cell] = true
+    # Few Motes: try every combination (exact). More Motes: the scalable method.
+    if motes.size() > exact_search_max:
+        return _scalable_arrangement(options, context)
 
-    var context := {"center": center, "heading": step_heading, "region": region,
-        "move_cost": move_cost, "must_move": must_move, "ideal_gap": _ideal_gap(),
-        "compact_zone": compact_zone}
-    # BRIDGE: while gathering, the only goal is to stand on the line's cells.
-    if formation_mode == FormationMode.BRIDGE:
-        context["bridge_targets"] = bridge_targets
     var best := {"score": 1 << 30, "movers": 1 << 30, "cells": result}
     var chosen: Array[Vector2i] = []
     _search_arrangements(0, options, chosen, context, best)
 
     result.assign(best["cells"])
     return result
+
+# Everything the score needs: the allowed cells around `center` (with their wall
+# contacts), the formation mode's settings, and the cost of moving. The hard rules
+# (the cohesion region) belong to `center`. The score can aim at a different cell,
+# `score_center`: used to catch up toward where the swarm wants to go while
+# staying legal around where it is. Returns an empty dictionary if the swarm
+# does not fit around `center` at all.
+func _scoring_context(center: Vector2i, step_heading: Vector2i, move_cost: int, must_move: bool, score_center: Vector2i = NO_SCORE_CENTER) -> Dictionary:
+    if score_center == NO_SCORE_CENTER:
+        score_center = center
+    var radius := _hard_radius()
+    if not world.cluster_fits(center, motes.size(), radius):
+        return {}
+
+    # The cells the swarm may use, each with its number of wall contacts.
+    var region := {}
+    for cell in world.cells_near(center, radius):
+        region[cell] = _wall_contacts(cell)
+
+    # COMPACT mode: the cells that count as "compact" at this center.
+    var compact_zone := {}
+    if formation_mode == FormationMode.COMPACT:
+        for cell in world.cells_near(score_center, _compact_radius_at(score_center)):
+            compact_zone[cell] = true
+
+    # Catch-up cells (see _best_arrangement): free cells just beyond the region.
+    # Only while the swarm gathers into its final formation after a bridge.
+    var catch_up := {}
+    if finishing_bridge:
+        for cell in world.cells_near(center, radius + motes.size()):
+            if not region.has(cell):
+                catch_up[cell] = _wall_contacts(cell)
+    var context := {"center": score_center, "heading": step_heading, "region": region, "catch_up": catch_up,
+        "move_cost": move_cost, "must_move": must_move, "ideal_gap": _ideal_gap(),
+        "compact_zone": compact_zone,
+        "one_sided_spacing": formation_mode == FormationMode.COMPACT and motes.size() > SPACING_TWO_SIDED_MAX}
+
+    # BRIDGE: while gathering, the only goal is to stand on the line's cells.
+    if formation_mode == FormationMode.BRIDGE:
+        context["bridge_targets"] = bridge_targets
+        context["bridge_assignment"] = bridge_assignment
+    return context
+
+# The score of an arrangement (lower is better) as the arrangement search sees it,
+# or -1 if the arrangement is not legal there. Used to compare search methods.
+func arrangement_score(cells: Array[Vector2i], center: Vector2i, step_heading: Vector2i, move_cost: int = MOVE_COST, must_move: bool = false) -> int:
+    var context := _scoring_context(center, step_heading, move_cost, must_move)
+    if context.is_empty() or cells.size() != motes.size():
+        return -1
+    var region: Dictionary = context["region"]
+    var seen := {}
+    for i in cells.size():
+        if not region.has(cells[i]) or seen.has(cells[i]):
+            return -1
+        if (cells[i] - mote_cells[i]).length_squared() > 1:
+            return -1
+        seen[cells[i]] = true
+    if not _is_legal(cells, context):
+        return -1
+    return _total_score(cells, context)
 
 # Tries every combination (depth-first), skipping repeated cells.
 func _search_arrangements(i: int, options: Array, chosen: Array[Vector2i], context: Dictionary, best: Dictionary) -> void:
@@ -963,24 +1388,11 @@ func _search_arrangements(i: int, options: Array, chosen: Array[Vector2i], conte
         chosen.pop_back()
 
 func _consider_arrangement(cells: Array[Vector2i], context: Dictionary, best: Dictionary) -> void:
-    # Two Motes exchanging cells would glide through each other.
-    for i in cells.size():
-        for j in range(i + 1, cells.size()):
-            if cells[i] == mote_cells[j] and cells[j] == mote_cells[i] and cells[i] != mote_cells[i]:
-                return
-
-    if not _is_linked(cells):
+    if not _is_legal(cells, context):
         return
 
-    var movers := 0
-    for i in cells.size():
-        if cells[i] != mote_cells[i]:
-            movers += 1
-
-    if movers == 0 and context["must_move"]:
-        return
-
-    var score := _arrangement_cost(cells, context) + int(context["move_cost"]) * movers
+    var movers := _count_movers(cells)
+    var score := _total_score(cells, context)
 
     # Strictly better score wins; at an equal score fewer movers wins; otherwise
     # the combination found first is kept (the search order is fixed).
@@ -989,60 +1401,283 @@ func _consider_arrangement(cells: Array[Vector2i], context: Dictionary, best: Di
         best["movers"] = movers
         best["cells"] = cells.duplicate()
 
-# How good an arrangement is, ignoring how far the Motes have to move to get
-# there. Lower is better. Terms (weights are the constants at the top):
-#   - center: each Mote's squared distance from the group center,
-#   - spacing: each pair's gap should be about the mode's ideal gap
-#     (IDEAL_GAP when flexible, COMPACT_GAP when compact),
-#   - heading: Motes should not stand ahead of the center,
-#   - walls: Motes prefer cells that do not touch walls or the grid edge,
-#   - leader: one Mote should stand on the center cell,
-#   - compact pull (COMPACT mode only): Motes should be within COMPACT_RADIUS.
-# A V, a staggered group and a loose triangle can all score the same, which is
-# what lets the swarm take different shapes in different situations.
+# An arrangement is LEGAL if no two Motes exchange cells (they would glide
+# through each other), the Motes stay linked as one group, and, when the center
+# is advancing, at least one Mote actually moves. Uniqueness, the region and
+# one-step moves are guaranteed by how the candidates are built.
+func _is_legal(cells: Array[Vector2i], context: Dictionary) -> bool:
+    for i in cells.size():
+        for j in range(i + 1, cells.size()):
+            if cells[i] == mote_cells[j] and cells[j] == mote_cells[i] and cells[i] != mote_cells[i]:
+                return false
+    if not _is_linked(cells):
+        return false
+    if context["must_move"] and _count_movers(cells) == 0:
+        return false
+    return true
+
+func _count_movers(cells: Array[Vector2i]) -> int:
+    var movers := 0
+    for i in cells.size():
+        if cells[i] != mote_cells[i]:
+            movers += 1
+    return movers
+
+# The score used to compare arrangements: how good it is, plus the cost of moving.
+func _total_score(cells: Array[Vector2i], context: Dictionary) -> int:
+    return _arrangement_cost(cells, context) + int(context["move_cost"]) * _count_movers(cells)
+
 func _arrangement_cost(cells: Array[Vector2i], context: Dictionary) -> int:
-    # Gathering into a bridge line: cost is how far the Motes are from the line's
-    # cells (each line cell used once). 0 means the line is formed.
+    var cost := 0
+    for i in cells.size():
+        cost += _cell_cost(i, cells[i], context)
+
+    # Gathering into a bridge line: only how far each Mote is from its line cell.
     if context.has("bridge_targets"):
-        return _min_assignment_cost(cells, context["bridge_targets"], 0, 0)
+        return cost
+
+    for i in cells.size():
+        for j in range(i + 1, cells.size()):
+            cost += _pair_cost(cells[i], cells[j], context)
+
+    if not cells.has(context["center"]):
+        cost += LEADER_WEIGHT
+
+    return cost
+
+# The part of the score that belongs to ONE Mote standing on `cell`.
+func _cell_cost(index: int, cell: Vector2i, context: Dictionary) -> int:
+    # Gathering into a bridge line: squared distance to this Mote's line cell
+    # (0 means the line is formed).
+    if context.has("bridge_targets"):
+        return (cell - context["bridge_assignment"][index]).length_squared()
 
     var center: Vector2i = context["center"]
     var step_heading: Vector2i = context["heading"]
     var region: Dictionary = context["region"]
     var compact_zone: Dictionary = context.get("compact_zone", {})
-    var cost := 0
-
-    for cell in cells:
-        var offset := cell - center
-        cost += CENTER_WEIGHT * offset.length_squared()
-        if not compact_zone.is_empty() and not compact_zone.has(cell):
-            cost += COMPACT_PULL
-        cost += AHEAD_WEIGHT * max(0, offset.x * step_heading.x + offset.y * step_heading.y)
-        cost += WALL_WEIGHT * region[cell]
-
-    for i in cells.size():
-        for j in range(i + 1, cells.size()):
-            var gap := _cell_gap(cells[i], cells[j]) - int(context["ideal_gap"])
-            cost += SPACING_WEIGHT * gap * gap
-
-    if not cells.has(center):
-        cost += LEADER_WEIGHT
-
+    var offset := cell - center
+    var cost := CENTER_WEIGHT * offset.length_squared()
+    if not compact_zone.is_empty() and not compact_zone.has(cell):
+        cost += COMPACT_PULL
+    cost += AHEAD_WEIGHT * max(0, offset.x * step_heading.x + offset.y * step_heading.y)
+    var contacts: int = region[cell] if region.has(cell) else context["catch_up"][cell]
+    cost += WALL_WEIGHT * contacts
     return cost
 
-# Cheapest way to pair the Motes' cells with the target cells (each target used
-# once), as the sum of squared distances. `used` is a bit mask of the targets
-# already taken. Fine for the few Motes this swarm has.
-func _min_assignment_cost(cells: Array[Vector2i], targets: Array[Vector2i], i: int, used: int) -> int:
-    if i == cells.size():
+# The part of the score that belongs to a PAIR of Motes: how far their gap is
+# from the mode's comfortable gap.
+func _pair_cost(a: Vector2i, b: Vector2i, context: Dictionary) -> int:
+    var gap := _cell_gap(a, b) - int(context["ideal_gap"])
+    if gap > 0 and context["one_sided_spacing"]:
         return 0
-    var lowest := 1 << 30
-    for t in targets.size():
-        if used & (1 << t) != 0:
+    return SPACING_WEIGHT * gap * gap
+
+# ---------- Scalable assignment ----------
+#
+# For more Motes than `exact_search_max`, trying every combination is too slow
+# (5 choices per Mote: 3,125 combinations for 5 Motes, 390,625 for 8). This
+# method uses the SAME score and the SAME legal-arrangement rules, but searches
+# only the most promising part of the space:
+#   1. Beam search. The Motes are handled in fixed order. After each Mote, only
+#      the BEAM_WIDTH cheapest partial arrangements are kept (cost so far plus
+#      the cheapest each remaining Mote could still cost). Keeping many partial
+#      arrangements, not just one, is what lets whole chains of Motes shift
+#      together, which a one-Mote-at-a-time method cannot do. Width 1 would be
+#      plain greedy.
+#   2. Polish. The best legal result is then improved, as long as the score gets
+#      lower (at most POLISH_PASSES sweeps), by moving one Mote, by moving one
+#      Mote into a cell whose occupant moves away, or by a "push chain": a Mote
+#      steps into a cell, the Mote standing there is pushed one step the same
+#      way, and so on down the line. Push chains are how a whole queue of Motes
+#      shuffles forward together, for example through a narrow corridor.
+# Everything is in a fixed order, so the same situation gives the same answer.
+#
+# The trade-off: the exact search is always optimal but grows with 5^N. This one
+# costs about N * BEAM_WIDTH * 5 steps, but it can miss the best arrangement when
+# the beam is too narrow. It is compared with the exact search in the tests.
+# Short and simple on purpose: no optimization libraries.
+func _scalable_arrangement(options: Array, context: Dictionary) -> Array[Vector2i]:
+    var result: Array[Vector2i] = []
+    var count := options.size()
+    var bridge_gathering := context.has("bridge_targets")
+
+    # What each Mote costs at the very least, to rank partial arrangements fairly.
+    var cheapest_rest: Array[int] = []
+    cheapest_rest.resize(count + 1)
+    cheapest_rest[count] = 0
+    for i in range(count - 1, -1, -1):
+        var cheapest := 1 << 30
+        for cell in options[i]:
+            cheapest = min(cheapest, _single_cost(i, cell, context))
+        cheapest_rest[i] = cheapest_rest[i + 1] + cheapest
+
+    # 1. Beam search. A partial arrangement is [rank key, serial, cost so far, cells].
+    var beam: Array = [[0, 0, 0, [] as Array[Vector2i]]]
+    var serial := 0
+    for i in count:
+        var expanded: Array = []
+        for partial in beam:
+            var placed: Array[Vector2i] = partial[3]
+            for cell in options[i]:
+                if placed.has(cell):
+                    continue
+                var cost: int = partial[2] + _single_cost(i, cell, context)
+                if not bridge_gathering:
+                    for other in placed:
+                        cost += _pair_cost(other, cell, context)
+                var extended := placed.duplicate()
+                extended.append(cell)
+                serial += 1
+                expanded.append([cost + cheapest_rest[i + 1], serial, cost, extended])
+        if expanded.is_empty():
+            return result
+        expanded.sort_custom(func(a: Array, b: Array) -> bool:
+            return a[0] < b[0] or (a[0] == b[0] and a[1] < b[1]))
+        beam = expanded.slice(0, BEAM_WIDTH)
+
+        # If the center is advancing, some Mote must move. Moving costs a little,
+        # so make sure arrangements with a mover are not all cut from the beam.
+        if context["must_move"] and i < count - 1:
+            var has_mover := false
+            for partial in beam:
+                if _count_movers_prefix(partial[3]) > 0:
+                    has_mover = true
+                    break
+            if not has_mover:
+                for partial in expanded:
+                    if _count_movers_prefix(partial[3]) > 0:
+                        beam.append(partial)
+                        if beam.size() >= BEAM_WIDTH + BEAM_WIDTH / 4:
+                            break
+
+    # Pick the best LEGAL complete arrangement (the leader term, links and swaps
+    # can only be judged now).
+    var best_cells: Array[Vector2i] = []
+    var best_score := 1 << 30
+    var best_movers := 1 << 30
+    for partial in beam:
+        var cells: Array[Vector2i] = partial[3]
+        if not _is_legal(cells, context):
             continue
-        var cost := (cells[i] - targets[t]).length_squared() + _min_assignment_cost(cells, targets, i + 1, used | (1 << t))
-        lowest = min(lowest, cost)
-    return lowest
+        var score := _total_score(cells, context)
+        var movers := _count_movers(cells)
+        if score < best_score or (score == best_score and movers < best_movers):
+            best_cells = cells
+            best_score = score
+            best_movers = movers
+
+    # "Everybody stays" is also a candidate (when it is legal and allowed).
+    var stay := mote_cells.duplicate()
+    if _cells_in_options(stay, options) and _is_legal(stay, context):
+        var stay_score := _total_score(stay, context)
+        if best_cells.is_empty() or stay_score < best_score:
+            best_cells = stay
+
+    if best_cells.is_empty():
+        return result
+
+    # 2. Polish.
+    return _polish(best_cells, options, context)
+
+# The cost of ONE Mote standing on `cell`, including the cost of moving there.
+func _single_cost(index: int, cell: Vector2i, context: Dictionary) -> int:
+    var cost := _cell_cost(index, cell, context)
+    if cell != mote_cells[index]:
+        cost += int(context["move_cost"])
+    return cost
+
+# How many of the first Motes (a partial arrangement) have moved.
+func _count_movers_prefix(cells: Array[Vector2i]) -> int:
+    var movers := 0
+    for i in cells.size():
+        if cells[i] != mote_cells[i]:
+            movers += 1
+    return movers
+
+func _cells_in_options(cells: Array[Vector2i], options: Array) -> bool:
+    for i in cells.size():
+        if not options[i].has(cells[i]):
+            return false
+    return true
+
+# Moves Mote `mover` one step to `cell`. If another Mote stands there it is pushed
+# one step in the same direction, and the Mote behind that one, and so on, until
+# a free cell is reached. Returns the new arrangement, or an empty array if some
+# pushed Mote cannot move that way (the cell is not one of its allowed options).
+func _push_chain(current: Array[Vector2i], mover: int, cell: Vector2i, options: Array) -> Array[Vector2i]:
+    var step := cell - current[mover]
+    var result := current.duplicate()
+    var target := cell
+    var guard := 0
+    while guard <= current.size():
+        guard += 1
+        var holder := -1
+        for k in result.size():
+            if k != mover and result[k] == target:
+                holder = k
+                break
+        result[mover] = target
+        if holder == -1:
+            return result
+        mover = holder
+        target += step
+        if not options[mover].has(target):
+            break
+    var none: Array[Vector2i] = []
+    return none
+
+# Improves a legal arrangement until nothing helps (or POLISH_PASSES sweeps).
+func _polish(start: Array[Vector2i], options: Array, context: Dictionary) -> Array[Vector2i]:
+    var current := start.duplicate()
+    var current_score := _total_score(current, context)
+    var current_movers := _count_movers(current)
+
+    for pass_number in POLISH_PASSES:
+        var improved := false
+        for i in current.size():
+            for cell in options[i]:
+                if cell == current[i]:
+                    continue
+
+                # What does moving Mote i to `cell` give? If another Mote already
+                # holds `cell`, that Mote has to move away.
+                var holder := current.find(cell)
+                var candidates: Array = []
+                if holder == -1:
+                    var plain := current.duplicate()
+                    plain[i] = cell
+                    candidates.append(plain)
+                else:
+                    for alternative in options[holder]:
+                        if alternative == cell or current.has(alternative):
+                            continue
+                        var ejected := current.duplicate()
+                        ejected[i] = cell
+                        ejected[holder] = alternative
+                        candidates.append(ejected)
+
+                # A push chain: the occupant is pushed the same way, and so on.
+                if holder != -1:
+                    var pushed := _push_chain(current, i, cell, options)
+                    if not pushed.is_empty():
+                        candidates.append(pushed)
+
+                for candidate in candidates:
+                    if not _is_legal(candidate, context):
+                        continue
+                    var score := _total_score(candidate, context)
+                    var movers := _count_movers(candidate)
+                    if score < current_score or (score == current_score and movers < current_movers):
+                        current = candidate
+                        current_score = score
+                        current_movers = movers
+                        improved = true
+                        break
+        if not improved:
+            break
+
+    return current
 
 # Distance between two cells counted in rows + columns.
 func _cell_gap(a: Vector2i, b: Vector2i) -> int:
@@ -1099,13 +1734,39 @@ func _draw() -> void:
 
     # Links are amber in BRIDGE mode so the line reads as one structure.
     var link_color := BRIDGE_COLOR if formation_mode == FormationMode.BRIDGE else LINK_COLOR
-    var link_width := LINK_WIDTH + 2.0 if formation_mode == FormationMode.BRIDGE else LINK_WIDTH
-    for i in motes.size():
-        for j in range(i + 1, motes.size()):
-            if _cell_gap(mote_cells[i], mote_cells[j]) <= LINK_DISTANCE:
-                draw_line(motes[i].position, motes[j].position, link_color, link_width, true)
+    var link_width := (LINK_WIDTH + 2.0 if formation_mode == FormationMode.BRIDGE else LINK_WIDTH) * _cell_scale()
+    for edge in _link_edges():
+        draw_line(motes[edge[0]].position, motes[edge[1]].position, link_color, link_width, true)
 
     _draw_route()
+
+# The links to draw: a minimal tree that connects every Mote through pairs at
+# most LINK_DISTANCE apart (shortest links first, ties in Mote order). A bigger
+# swarm shows N - 1 clear lines instead of a tangle, and still shows that the
+# group is connected.
+func _link_edges() -> Array:
+    var edges: Array = []
+    var count := mote_cells.size()
+    if count < 2:
+        return edges
+
+    var in_tree := [0]
+    while in_tree.size() < count:
+        var best := []
+        for i in in_tree:
+            for j in count:
+                if in_tree.has(j):
+                    continue
+                var gap := _cell_gap(mote_cells[i], mote_cells[j])
+                if gap > LINK_DISTANCE:
+                    continue
+                if best.is_empty() or gap < best[0] or (gap == best[0] and (i < best[1] or (i == best[1] and j < best[2]))):
+                    best = [gap, i, j]
+        if best.is_empty():
+            break
+        edges.append([best[1], best[2]])
+        in_tree.append(best[2])
+    return edges
 
 # BRIDGE feedback: the line the Motes are gathering into (outlined) and every
 # hazard cell a Mote is currently standing over (filled amber, the supported
@@ -1117,7 +1778,7 @@ func _draw_bridge_support() -> void:
     var size: float = world.cell_size
     if state == SwarmState.RECONFIGURING:
         for cell in bridge_targets:
-            var rect := Rect2(Vector2(cell) * size, Vector2(size, size)).grow(-3.0)
+            var rect := Rect2(Vector2(cell) * size, Vector2(size, size)).grow(-3.0 * _cell_scale())
             draw_rect(rect, BRIDGE_COLOR, false, 2.0)
 
     for mote in motes:
@@ -1125,7 +1786,7 @@ func _draw_bridge_support() -> void:
         if world.is_hazard(cell):
             var rect := Rect2(Vector2(cell) * size, Vector2(size, size))
             draw_rect(rect, Color(BRIDGE_COLOR, 0.35), true)
-            draw_rect(rect.grow(-2.0), BRIDGE_COLOR, false, 2.0)
+            draw_rect(rect.grow(-2.0 * _cell_scale()), BRIDGE_COLOR, false, 2.0)
 
 # The line follows the group CENTER, because the whole swarm travels along it.
 # Only the route is drawn: no goal circle or radius ring.
@@ -1137,6 +1798,8 @@ func _draw_route() -> void:
     for center in route:
         points.append(world.cell_to_world(center))
 
-    draw_polyline(points, ROUTE_COLOR, 4.0, true)
+    # Never thinner than 2.5 px, so the route stays readable on a bigger map.
+    var route_width := maxf(2.5, 4.0 * _cell_scale())
+    draw_polyline(points, ROUTE_COLOR, route_width, true)
     for point in points:
-        draw_circle(point, 4.0, ROUTE_COLOR)
+        draw_circle(point, route_width, ROUTE_COLOR)

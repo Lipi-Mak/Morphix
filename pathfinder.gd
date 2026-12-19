@@ -37,10 +37,14 @@ const DIRECTIONS: Array[Vector2i] = [
 
 var world: Node2D
 
-# Results of the most recent find_path() call, kept for future metrics.
+# Results of the most recent search, kept for future metrics.
 var path_found := false
 # Number of cells taken off the queue and examined (includes the goal cell).
 var explored_count := 0
+# Number of steps in the path found (0 if there is no path, or start == goal).
+# BFS reaches a cell first by the fewest steps, so this is the SHORTEST length in
+# cell steps, not just any route.
+var path_length := 0
 
 func _init(p_world: Node2D) -> void:
     world = p_world
@@ -65,24 +69,55 @@ func find_group_path(start_anchor: Vector2i, goal_anchor: Vector2i, group_size: 
 # `direction`. The search moves the line's FRONT cell. A front position is only
 # walkable if the line there is valid under World.bridge_line_valid (all cells
 # on the grid and not solid, and at least one Mote on solid ground), so the
-# route may cross hazard cells only while the line stays anchored. Returns the
-# front cells AFTER the start, ending at goal_front. Same result convention as
-# find_path.
-func find_bridge_path(start_front: Vector2i, goal_front: Vector2i, direction: Vector2i, group_size: int) -> Array[Vector2i]:
+# route may cross hazard cells only while the line stays anchored.
+#
+# The goal is a CELL the line must cover (a Mote stands on it). The search first
+# looks for the nearest position where the whole line is back on solid ground
+# (the crossing is finished). Only if the grid has no such position, for example
+# when the line is longer than the room beyond the gap, it accepts the nearest
+# valid line that covers the goal even if part of it is still over the gap.
+# Returns the front cells AFTER the start, ending at the final front. Same
+# result convention as find_path.
+func find_bridge_path(start_front: Vector2i, goal_cell: Vector2i, direction: Vector2i, group_size: int) -> Array[Vector2i]:
     var fits := func(front: Vector2i) -> bool:
         return world.bridge_line_valid(front, direction, group_size)
-    return _search(start_front, goal_front, fits)
+
+    var finished := func(front: Vector2i) -> bool:
+        var cells: Array[Vector2i] = world.bridge_line_cells(front, direction, group_size)
+        if not cells.has(goal_cell):
+            return false
+        for cell in cells:
+            if not world.is_free(cell):
+                return false
+        return true
+    var route := _search(start_front, goal_cell, fits, finished)
+    if path_found:
+        return route
+
+    var explored_so_far := explored_count
+    var covers_goal := func(front: Vector2i) -> bool:
+        var cells: Array[Vector2i] = world.bridge_line_cells(front, direction, group_size)
+        return cells.has(goal_cell)
+    route = _search(start_front, goal_cell, fits, covers_goal)
+    explored_count += explored_so_far
+    return route
 
 # The shared BFS. `can_stand(cell)` says whether the thing being planned (one
 # cell, or a whole group centered on that anchor) may occupy `cell`.
-func _search(start: Vector2i, goal: Vector2i, can_stand: Callable) -> Array[Vector2i]:
+# `is_goal(cell)` is optional: when given, the search ends at the first cell that
+# satisfies it (instead of one exact goal cell), and the route ends there.
+func _search(start: Vector2i, goal: Vector2i, can_stand: Callable, is_goal: Callable = Callable()) -> Array[Vector2i]:
     path_found = false
     explored_count = 0
+    path_length = 0
 
     var no_path: Array[Vector2i] = []
 
     # A route cannot begin or end on a position that is not allowed.
-    if not can_stand.call(start) or not can_stand.call(goal):
+    var custom_goal := is_goal.is_valid()
+    if not can_stand.call(start):
+        return no_path
+    if not custom_goal and not can_stand.call(goal):
         return no_path
 
     # came_from[cell] = the cell we stepped from to reach it.
@@ -99,9 +134,12 @@ func _search(start: Vector2i, goal: Vector2i, can_stand: Callable) -> Array[Vect
         head += 1
         explored_count += 1
 
-        if cell == goal:
+        var reached: bool = is_goal.call(cell) if custom_goal else cell == goal
+        if reached:
             path_found = true
-            return _build_path(came_from, start, goal)
+            var found := _build_path(came_from, start, cell)
+            path_length = found.size()
+            return found
 
         for direction in DIRECTIONS:
             var neighbor := cell + direction

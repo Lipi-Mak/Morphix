@@ -40,6 +40,10 @@ func _draw() -> void:
         var end_point := Vector2(width, y * world.cell_size)
         draw_line(start_point, end_point, GRID_COLOR, 1.0, true)
 
+# The marker insets were designed for 48 px cells and shrink on a smaller grid.
+func _scale() -> float:
+    return world.cell_size / 48.0
+
 func _cell_rect(cell: Vector2i) -> Rect2:
     var size: float = world.cell_size
     return Rect2(Vector2(cell) * size, Vector2(size, size))
@@ -50,7 +54,7 @@ func _draw_start_marker() -> void:
 func _draw_goal_marker() -> void:
     var rect := _cell_rect(world.goal_cell)
     draw_rect(rect, GOAL_FILL, true)
-    draw_rect(rect.grow(-4.0), GOAL_COLOR, false, 2.0)
+    draw_rect(rect.grow(-4.0 * _scale()), GOAL_COLOR, false, 2.0)
     # Target ring at the exact cell center.
     draw_arc(world.cell_to_world(world.goal_cell), world.cell_size * 0.22, 0.0, TAU, 32, GOAL_COLOR, 2.0, true)
 
@@ -59,7 +63,7 @@ func _draw_hazard_cells() -> void:
     for cell in world.hazard_cells:
         var rect := _cell_rect(cell)
         draw_rect(rect, HAZARD_FILL, true)
-        var inset := 6.0
+        var inset := 6.0 * _scale()
         var a := rect.position + Vector2(inset, rect.size.y - inset)
         var b := rect.position + Vector2(rect.size.x - inset, inset)
         draw_line(a, b, HAZARD_HATCH, 2.0, true)

@@ -16,6 +16,11 @@ enum MoteState {
 
 var current_state: MoteState = MoteState.IDLE
 
+# A subtle accent for this Mote's outer ring, so the Motes of a larger swarm can be
+# told apart. The Swarm sets it. The fill still shows the state: cyan when
+# still, yellow while moving.
+var accent_color := Color("#BDF7FF")
+
 # Pixel position this Mote is gliding toward while MOVING.
 var target_position := Vector2.ZERO
 
@@ -26,9 +31,28 @@ var start_delay_left := 0.0
 # Kept for the Swarm so it can be handed to the Mote once at spawn time.
 var world: Node2D
 
+# The radius and speed above were designed for a 48 px cell. On a map with smaller
+# cells (demo_large_map) both shrink by the same factor, so a Mote fills the same
+# part of a cell and takes the same time to cross one.
+const DESIGN_CELL_SIZE := 48.0
+var _cell_scale := 1.0
+
 # Called by the Swarm right after the Mote is created.
 func setup(p_world: Node2D) -> void:
     world = p_world
+    set_cell_scale(world.cell_size)
+
+# Resizes this Mote for a grid whose cells are `cell_size` px wide. The change is
+# applied as a ratio, so anything the Swarm already did to `speed` is kept.
+func set_cell_scale(cell_size: float) -> void:
+    var new_scale := cell_size / DESIGN_CELL_SIZE
+    if is_equal_approx(new_scale, _cell_scale):
+        return
+    var ratio := new_scale / _cell_scale
+    radius *= ratio
+    speed *= ratio
+    _cell_scale = new_scale
+    queue_redraw()
 
 func _ready() -> void:
     queue_redraw()
@@ -78,11 +102,11 @@ func _draw() -> void:
 
     draw_arc(
         Vector2.ZERO,
-        radius + 2.0,
+        radius + 2.0 * _cell_scale,
         0.0,
         TAU,
         32,
-        Color("#BDF7FF"),
-        2.0,
+        accent_color,
+        maxf(1.5, 2.0 * _cell_scale),
         true
     )
