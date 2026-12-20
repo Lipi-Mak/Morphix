@@ -35,6 +35,7 @@ extends Node2D
 
 const MOTE_SCENE := preload("res://mote.tscn")
 const Pathfinder := preload("res://pathfinder.gd")
+const SensorSuite := preload("res://sensor_suite.gd")
 
 # Faint line joining Motes that are close together, so the group reads as one.
 const LINK_COLOR := Color(0.35, 0.88, 1.0, 0.35)
@@ -53,6 +54,13 @@ const STATUS_GOOD_COLOR := Color(0.29, 0.87, 0.5)
 const STATUS_BAD_COLOR := Color(1.0, 0.45, 0.45)
 # REPLANNING is about the route, so it uses a pale violet next to the route color.
 const STATUS_REPLAN_COLOR := Color(0.82, 0.74, 1.0)
+# Sensor view colors (only drawn while the sensor view is on, key V): free ground is a soft
+# mint, a solid obstacle is pink, a hazard is orange-red and a dynamic obstacle is the same
+# pale blue-white as the highlight that marks a dynamic change.
+const SENSOR_FREE_COLOR := Color(0.43, 0.91, 0.72)
+const SENSOR_SOLID_COLOR := Color(1.0, 0.47, 0.78)
+const SENSOR_HAZARD_COLOR := Color(1.0, 0.42, 0.24)
+const SENSOR_DYNAMIC_COLOR := Color(0.91, 0.96, 1.0)
 
 # Two Motes count as linked (and get a faint line) when they are at most this
 # many cells apart (rows + columns). The group must always stay linked together,
@@ -361,10 +369,49 @@ var _test_key_was_down := false
 # The drawing layer above the obstacles (see _ready).
 var _overlay: Node2D
 
+# ---- Sensors (Phase 12) ----
+# A simplified model: ONE sensor suite at the swarm center (see sensor_suite.gd). It scans
+# the grid along short straight rays and along the next few cells of the route. The
+# planner still reads the whole map. What the sensors add is a LOCAL warning: a route
+# cell that is no longer free is noticed within `sensing_range` cells and the swarm
+# stops at the next cell boundary and replans, even if nothing told it the world changed.
+#
+# `sensors_enabled` switches the sensing and this safety behavior (off = exactly the
+# Phase 11 behavior). The V key only shows or hides the sensor view.
+@export var sensors_enabled := true
+# How far each ray reaches, in cells (typically 3 to 5).
+@export_range(1, 8) var sensing_range := 4:
+    set = _set_sensing_range
+# Also scan the four diagonals.
+@export var sensor_diagonals := false:
+    set = _set_sensor_diagonals
+
+var sensor_suite
+# The latest reading (see SensorSuite for the format), {} while the sensors are off.
+var sensor_reading: Dictionary = {}
+# What the sensor status says: SENSOR OFF, SENSOR ACTIVE, OBSTACLE DETECTED, HAZARD
+# DETECTED or PATH CLEAR.
+var sensor_status := "SENSOR OFF"
+# Show the rays and detected cells, and the small sensor label (key V). Display only.
+var sensor_view := false
+# How many times the sensors found the route blocked (this mission). Measured.
+var sensor_warnings := 0
+var sensor_label: Label
+var _sensor_alert := ""
+var _view_key_was_down := false
+# Who noticed the blocked route: "signal" (the world said it changed) or "sensor" (only
+# the local scan saw it), and what the sensors saw, for the replan log.
+var _replan_cause := ""
+var _replan_sensed: Dictionary = {}
+# What the sensors were looking at when the swarm stopped, shown while REPLANNING (by then
+# the route has been cleared, so a fresh scan has no route cell to point at).
+var _replan_focus: Dictionary = {}
+
 @onready var world: Node2D = $"../World"
 
 func _ready() -> void:
     pathfinder = Pathfinder.new(world)
+    sensor_suite = SensorSuite.new(world, sensing_range, sensor_diagonals)
 
     # Small status text in the free strip below the grid, and the swarm count
     # at the right-hand end of the same strip.
@@ -385,8 +432,25 @@ func _ready() -> void:
     # would otherwise cover the marker.
     _overlay = Node2D.new()
     _overlay.z_index = 10
-    _overlay.draw.connect(_draw_invalid_route)
+    _overlay.draw.connect(_draw_overlay)
     add_child(_overlay)
+
+    # A small label for the sensor view, in the top-left corner of the grid, hidden
+    # until the view is switched on.
+    sensor_label = Label.new()
+    sensor_label.position = Vector2(6, 6)
+    sensor_label.z_index = 11
+    sensor_label.visible = false
+    sensor_label.add_theme_font_size_override("font_size", 12)
+    var plate := StyleBoxFlat.new()
+    plate.bg_color = Color(0.06, 0.09, 0.15, 0.82)
+    plate.set_corner_radius_all(6)
+    plate.content_margin_left = 8
+    plate.content_margin_right = 8
+    plate.content_margin_top = 3
+    plate.content_margin_bottom = 3
+    sensor_label.add_theme_stylebox_override("normal", plate)
+    add_child(sensor_label)
 
     # A changed layout makes any plan and any Mote position suspect: start over
     # (this also checks again that the swarm fits at the start).
@@ -502,6 +566,12 @@ func _physics_process(delta: float) -> void:
         reset_formation()
         return
 
+    # V shows or hides the sensor view (display only, never changes behavior).
+    var view_key_down := Input.is_physical_key_pressed(KEY_V)
+    if view_key_down and not _view_key_was_down:
+        toggle_sensor_view()
+    _view_key_was_down = view_key_down
+
     # With no Motes there is nothing to simulate; only R (above) does anything.
     if state == SwarmState.SPAWN_FAILED:
         return
@@ -512,6 +582,8 @@ func _physics_process(delta: float) -> void:
         navigate_requested = true
 
     _update_mission_and_dynamics(delta)
+    if sensor_view:
+        _refresh_sensor_reading()
 
     if moving:
         _advance_move(delta)
@@ -612,11 +684,19 @@ func _choose_next_move() -> bool:
     # A dynamic obstacle changed. Every Mote is on a cell center here, so this is the
     # safe moment to look at the route. If it no longer works the swarm stays where it
     # is and plans again.
+    _refresh_sensor_reading()
     if _layout_dirty:
         _layout_dirty = false
         if _plan_is_invalid():
-            _begin_replanning()
+            _begin_replanning("signal")
             return false
+    # The sensors see a route cell ahead that is not free ground (or a hazard, unless the
+    # swarm is a bridge), even though nothing signalled a change: stop and plan again.
+    # A route the sensors find clear is left alone.
+    if _sensor_route_blocked():
+        invalid_cell = sensor_reading["route"]["cell"]
+        _begin_replanning("sensor")
+        return false
 
     # A Space press starts planning, but only from a state that accepts input.
     if navigate_requested:
@@ -962,6 +1042,11 @@ func _reset_mission() -> void:
     _layout_dirty = false
     _changed_ids.clear()
     _replan_from_strategy = ""
+    _replan_cause = ""
+    _replan_sensed = {}
+    _replan_focus = {}
+    sensor_warnings = 0
+    _sensor_alert = ""
 
 # Asks for the test key (T) event. A real key press does the same. Tests and demos
 # without a keyboard call this directly.
@@ -1005,6 +1090,145 @@ func _on_dynamic_changed(ids: Array) -> void:
             _changed_ids.append(id)
     queue_redraw()
 
+# ---------- Sensors ----------
+# The sensors LOOK, they never move anything. Everything here either reads the grid through
+# the sensor suite or decides whether to ask for a replan. See sensor_suite.gd for the model.
+
+func _set_sensing_range(value: int) -> void:
+    sensing_range = clampi(value, SensorSuite.MIN_RANGE, SensorSuite.MAX_RANGE)
+    if sensor_suite != null:
+        sensor_suite.sensing_range = sensing_range
+        _refresh_sensor_reading()
+
+func _set_sensor_diagonals(value: bool) -> void:
+    sensor_diagonals = value
+    if sensor_suite != null:
+        sensor_suite.use_diagonals = value
+        _refresh_sensor_reading()
+
+# Shows or hides the sensor view (the V key does this). Display only.
+func toggle_sensor_view() -> void:
+    sensor_view = not sensor_view
+    _refresh_sensor_reading()
+    _update_sensor_label()
+    if _overlay != null:
+        _overlay.queue_redraw()
+
+# The direction the swarm faces: the way it last moved or is going to move.
+func _facing() -> Vector2i:
+    if route_index < route.size():
+        var toward := route[route_index] - anchor_cell
+        if abs(toward.x) + abs(toward.y) == 1:
+            return toward
+    if abs(heading.x) + abs(heading.y) == 1:
+        return heading
+    return Vector2i.RIGHT
+
+# The route centers still ahead, for the sensors to look at. A bridge route is a list
+# of line FRONT cells, so each one stands for the cell the line's front moves onto.
+func _route_ahead() -> Array[Vector2i]:
+    var ahead: Array[Vector2i] = []
+    if state != SwarmState.NAVIGATING and state != SwarmState.RECONFIGURING:
+        return ahead
+    if finishing_bridge:
+        return ahead
+    for i in range(route_index, mini(route.size(), route_index + sensing_range)):
+        ahead.append(route[i])
+    return ahead
+
+# Takes a new reading from where the swarm stands now. With the sensors switched off
+# there is no reading and the status says so.
+func _refresh_sensor_reading() -> void:
+    if not sensors_enabled or sensor_suite == null or motes.is_empty():
+        sensor_reading = {}
+        _set_sensor_status("SENSOR OFF")
+        return
+    sensor_reading = sensor_suite.scan(anchor_cell, _facing(), _route_ahead(), formation_mode == FormationMode.BRIDGE)
+    if sensor_view and _overlay != null:
+        _overlay.queue_redraw()      # the rays follow the center
+    var status: String = sensor_reading["status"]
+    # While a sensor alert is being handled, keep saying what was found.
+    if state == SwarmState.REPLANNING and _sensor_alert != "":
+        status = _sensor_alert
+    _set_sensor_status(status)
+
+func _set_sensor_status(text: String) -> void:
+    if text == sensor_status and sensor_label != null:
+        _update_sensor_label()
+        return
+    sensor_status = text
+    _update_sensor_label()
+    if _overlay != null:
+        _overlay.queue_redraw()
+
+# True if the sensors find a route center within range that is not somewhere the swarm
+# can go: a solid obstacle, the grid edge, or a hazard when the swarm is not a bridge.
+# Only a swarm that is following a route is looked at. The sensors never override a route
+# they find clear.
+func _sensor_route_blocked() -> bool:
+    if sensor_reading.is_empty() or sensor_reading["route"].is_empty():
+        return false
+    return sensor_reading["route"]["blocked"]
+
+# The status to show while a replan was triggered by what was sensed.
+func _alert_status() -> String:
+    if sensor_reading.is_empty() or sensor_reading["route"].is_empty():
+        return "OBSTACLE DETECTED"
+    return "HAZARD DETECTED" if sensor_reading["route"]["type"] == "HAZARD" else "OBSTACLE DETECTED"
+
+# A short record of what the sensors saw, for the replan log.
+func _sensed_summary() -> Dictionary:
+    if sensor_reading.is_empty():
+        return {"enabled": false}
+    var route: Dictionary = sensor_reading["route"]
+    var forward: Dictionary = sensor_reading["rays"][0]
+    return {
+        "enabled": true,
+        "center": sensor_reading["center"],
+        "facing": sensor_reading["facing"],
+        "route_blocked": not route.is_empty() and route["blocked"],
+        "route_distance": route.get("distance", 0) if not route.is_empty() else 0,
+        "route_cell": route.get("cell", Vector2i(-1, -1)) if not route.is_empty() else Vector2i(-1, -1),
+        "route_type": route.get("type", "NONE") if not route.is_empty() else "NONE",
+        "route_role": route.get("role", "") if not route.is_empty() else "",
+        "forward_distance": forward["obstacle_distance"],
+        "forward_type": forward["obstacle_type"],
+        "status": sensor_reading["status"]}
+
+func _update_sensor_label() -> void:
+    if sensor_label == null:
+        return
+    sensor_label.visible = sensor_view
+    if not sensor_view:
+        return
+    var text := "SENSOR  " + sensor_status.replace("SENSOR ", "")
+    if sensor_status == "SENSOR OFF":
+        text = "SENSOR OFF"
+    elif not sensor_reading.is_empty():
+        # Name what the status is about (the blocked route cell, or what is straight ahead),
+        # so the distance shown always belongs to the word next to it.
+        var focus: Dictionary = sensor_reading["focus"]
+        if state == SwarmState.REPLANNING and _sensor_alert != "":
+            focus = _replan_focus
+        if not focus.is_empty():
+            var what: String = focus["role"] if focus["role"] != "" and focus["role"] != "unknown" else focus["type"].to_lower()
+            if focus["type"] == "DYNAMIC":
+                what += " (dynamic)"
+            if focus["source"] == "ROUTE":
+                text += "   %s on route, %d ahead" % [what, focus["distance"]]
+            else:
+                text += "   %s %d %s" % [what, focus["distance"], focus["compass"]]
+        text += "   range %d" % sensor_reading["range"]
+    sensor_label.text = text
+    var color := SENSOR_FREE_COLOR
+    if sensor_status == "OBSTACLE DETECTED":
+        color = SENSOR_SOLID_COLOR
+    elif sensor_status == "HAZARD DETECTED":
+        color = SENSOR_HAZARD_COLOR
+    elif sensor_status == "SENSOR OFF":
+        color = STATUS_COLOR
+    sensor_label.add_theme_color_override("font_color", color)
+
 # ---------- Replanning ----------
 
 # True if the route the swarm is following no longer works. Only the centers still
@@ -1038,8 +1262,14 @@ func _first_invalid_center() -> Vector2i:
 
 # The route is invalid: stop where we are (every Mote is on a cell center), keep the
 # old route to show it, and plan again after a short pause so it can be read.
-func _begin_replanning() -> void:
+func _begin_replanning(cause: String = "signal") -> void:
     replan_count += 1
+    _replan_cause = cause
+    _replan_sensed = _sensed_summary()
+    _replan_focus = sensor_reading["focus"].duplicate() if not sensor_reading.is_empty() else {}
+    if cause == "sensor" or _replan_sensed.get("route_blocked", false):
+        sensor_warnings += 1
+        _sensor_alert = _alert_status()
     route_invalidated = true
     _replan_from_strategy = strategy_name
     invalid_route = route.slice(route_index)
@@ -1050,11 +1280,11 @@ func _begin_replanning() -> void:
     regroup_steps = 0
     replan_time_left = REPLAN_PAUSE
     settled = true
-    status_note = "route blocked at %s" % invalid_cell
+    status_note = ("obstacle sensed at %s" % invalid_cell) if cause == "sensor" else ("route blocked at %s" % invalid_cell)
     _set_state(SwarmState.REPLANNING)
     _overlay.queue_redraw()
-    print("Swarm: REPLANNING (%d) - the %s route is blocked at %s (changed: %s)." % [
-        replan_count, _replan_from_strategy, invalid_cell, _changed_ids])
+    print("Swarm: REPLANNING (%d) - the %s route is blocked at %s (found by: %s, changed: %s, sensed: %s)." % [
+        replan_count, _replan_from_strategy, invalid_cell, cause, _changed_ids, _replan_sensed])
     queue_redraw()
 
 func _tick_replanning(delta: float) -> void:
@@ -1072,7 +1302,9 @@ func _run_replanner() -> void:
         "changed": _changed_ids.duplicate(),
         "blocked_at": invalid_cell,
         "from_strategy": _replan_from_strategy,
-        "old_route_remaining": invalid_route.size()}
+        "old_route_remaining": invalid_route.size(),
+        "cause": _replan_cause,
+        "sensed": _replan_sensed.duplicate()}
     _changed_ids.clear()
     flexible_explored = 0
     compact_explored = 0
@@ -2041,6 +2273,84 @@ func _draw_bridge_support() -> void:
 
 # The line follows the group CENTER, because the whole swarm travels along it.
 # Only the route is drawn: no goal circle or radius ring.
+# Everything drawn on the overlay layer (above the obstacles): the sensor view, and the
+# invalidated route while REPLANNING.
+func _draw_overlay() -> void:
+    _draw_sensor_view()
+    _draw_invalid_route()
+
+# The sensor view (key V): faint rays out to the sensing range, a small marker on each
+# scanned cell colored by what the sensor found there (free ground, solid obstacle,
+# hazard, dynamic obstacle), and a bright ring on the first thing each ray hit. Drawn
+# from the latest reading, so it shows exactly what the sensors reported. Nothing is
+# drawn when the view is off.
+func _draw_sensor_view() -> void:
+    if not sensor_view or sensor_reading.is_empty():
+        return
+    var cell_px: float = world.cell_size
+    var center: Vector2 = world.cell_to_world(sensor_reading["center"])
+    var scale := _cell_scale()
+    for ray in sensor_reading["rays"]:
+        var end: Vector2 = center
+        for item in ray["cells"]:
+            var point: Vector2 = world.cell_to_world(item["cell"])
+            var color := _sensor_color(item["type"])
+            if item["type"] != "EDGE":
+                end = point      # the ray ends on the last cell it reached
+            # The view never paints over a Mote (also while it glides): no marker under one.
+            if not _under_a_mote(point):
+                _overlay.draw_circle(point, maxf(1.8, 2.6 * scale), Color(color, 0.55))
+        _draw_ray_line(center, end)
+        var hit: Dictionary = ray["first_hit"]
+        if hit["type"] != "NONE" and hit["type"] != "EDGE":
+            var hit_point: Vector2 = world.cell_to_world(hit["cell"])
+            _overlay.draw_arc(hit_point, cell_px * 0.36, 0.0, TAU, 24, Color(_sensor_color(hit["type"]), 0.95), maxf(1.5, 2.0 * scale), true)
+    # the route cells the sensors are checking, as small diamonds
+    var route: Dictionary = sensor_reading["route"]
+    if not route.is_empty() and route["blocked"]:
+        var cell_point: Vector2 = world.cell_to_world(route["cell"])
+        var arm := cell_px * 0.3
+        var diamond := PackedVector2Array([cell_point + Vector2(0, -arm), cell_point + Vector2(arm, 0), cell_point + Vector2(0, arm), cell_point + Vector2(-arm, 0), cell_point + Vector2(0, -arm)])
+        _overlay.draw_polyline(diamond, Color(_sensor_color(route["type"]), 0.95), maxf(1.5, 2.0 * scale), true)
+
+# The faint dashed ray from the center to the last cell it reached, drawn in short pieces
+# that skip any cell a Mote stands on (so the rays pass BEHIND the swarm).
+func _draw_ray_line(from: Vector2, to: Vector2) -> void:
+    var length := from.distance_to(to)
+    if length < 1.0:
+        return
+    var direction := (to - from) / length
+    var scale := _cell_scale()
+    var width := maxf(1.0, 1.5 * scale)
+    var color := Color(SENSOR_FREE_COLOR, 0.28)
+    var dash := 4.0 * scale + 1.0
+    var at := 0.0
+    while at < length:
+        var piece_end := minf(at + dash, length)
+        var middle := from + direction * ((at + piece_end) / 2.0)
+        if not _under_a_mote(middle):
+            _overlay.draw_line(from + direction * at, from + direction * piece_end, color, width, true)
+        at += dash * 2.0
+
+# True if `point` (a pixel position) is on a Mote's body or its accent ring.
+func _under_a_mote(point: Vector2) -> bool:
+    for mote in motes:
+        if mote.position.distance_to(point) <= mote.radius + 3.0 * _cell_scale():
+            return true
+    return false
+
+func _sensor_color(type: String) -> Color:
+    match type:
+        "OBSTACLE":
+            return SENSOR_SOLID_COLOR
+        "HAZARD":
+            return SENSOR_HAZARD_COLOR
+        "DYNAMIC":
+            return SENSOR_DYNAMIC_COLOR
+        "EDGE":
+            return Color(0.6, 0.65, 0.75)
+    return SENSOR_FREE_COLOR
+
 # While REPLANNING: the route that became invalid, as a dashed line in the failure
 # color, and a ring with a cross on the first center where it no longer works. Drawn on
 # the overlay (a layer above the obstacles), so it is called when the overlay redraws.

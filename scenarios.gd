@@ -22,6 +22,10 @@ extends RefCounted
 # the swarm plans again), "replacement" (the strategy after the first replan) and
 # "exceptions": {swarm size: keys that differ for that size}.
 #
+# A dynamic obstacle can be SILENT ("silent": true): when it changes, the world does NOT tell
+# anyone. Only the swarm's own sensors can notice it (Phase 12). Its change is still drawn,
+# and still logged.
+#
 # A DYNAMIC obstacle has several named poses (a position, or null for "not there"),
 # the pose it starts in, and events. An event says "when this TRIGGER happens, go to
 # this pose" (or "cycle" for the next pose). Triggers (dynamics.gd):
@@ -54,7 +58,7 @@ const ROLE_SHAPES := {
 }
 
 # The order scenarios are listed in (and in the Inspector).
-const IDS: Array[String] = ["baseline", "warehouse", "debris", "corridor", "bridge", "dynamic", "shapes", "large"]
+const IDS: Array[String] = ["baseline", "warehouse", "debris", "corridor", "bridge", "dynamic", "surprise", "shapes", "large"]
 
 # The Phase 10 checkboxes, as scenario ids (first one wins in a scene saved with several).
 const LEGACY_FLAGS := {
@@ -119,6 +123,21 @@ static func definition(id: String, scene_columns: int = 24, scene_rows: int = 13
             # strip, so the planner refuses those sizes before anything moves.
             def["expected"] = {"outcome": "SUCCESS", "strategy": "BRIDGE", "final_formation": "FLEXIBLE", "replans": 0,
                 "exceptions": {7: {"outcome": "NO_PATH", "strategy": ""}, 8: {"outcome": "NO_PATH", "strategy": ""}}}
+        "surprise":
+            def["title"] = "SURPRISE OBSTACLE"
+            def["description"] = "The default map, but a crate drops onto the route without any warning when the swarm is six cells away. Nothing announces it: the swarm's sensors have to notice it as they get close. With the sensors off the swarm cannot keep up with its old route and stalls."
+            def["obstacles"] = []
+            def["dynamic"] = [
+                {
+                    "id": "crate", "shape": Shape.SQUARE, "size": Vector2i(2, 2), "rotation": 0, "role": "crate",
+                    "silent": true,
+                    "poses": {"away": null, "ahead": Vector2i(13, 4)},
+                    "initial": "away",
+                    "events": [{"trigger": {"type": "region", "rect": Rect2i(6, 4, 2, 3)}, "to": "ahead"}]
+                }]
+            # The crate covers (13..14, 4..5), the row the route runs along. The swarm learns about it
+            # only from its sensors (range 4), stops, and replans around it over the open ground.
+            def["expected"] = {"outcome": "SUCCESS", "strategy": "FLEXIBLE", "replans": 1, "replacement": "FLEXIBLE", "needs_sensors": true}
         "shapes":
             def["title"] = "SHAPES TEST"
             def["kind"] = "test"

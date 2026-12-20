@@ -40,7 +40,7 @@ const Shape := ObstacleScript.Shape
 # restarts the swarm. Setting it to one of the four older demo ids also ticks the
 # matching checkbox below, and ticking a checkbox sets the scenario, so there is
 # always exactly ONE scenario and the checkboxes never disagree with it.
-@export_enum("baseline", "warehouse", "debris", "corridor", "bridge", "dynamic", "shapes", "large") var scenario := "baseline":
+@export_enum("baseline", "warehouse", "debris", "corridor", "bridge", "dynamic", "surprise", "shapes", "large") var scenario := "baseline":
     set = _set_scenario
 
 # The older demo checkboxes, kept as shortcuts for the scenario of the same name
@@ -567,6 +567,16 @@ func _refresh_layout() -> void:
         _spawn_obstacles()
     layout_changed.emit()
 
+# The obstacle (an entry of `obstacles`) that covers `cell`, or an empty dictionary if no
+# obstacle does. A cell that is blocked but belongs to no entry was blocked by hand (code
+# or a test edited blocked_cells directly), so it has no role: the sensors call it
+# "unknown".
+func obstacle_entry_at(cell: Vector2i) -> Dictionary:
+    for entry in obstacles:
+        if entry["cells"].has(cell):
+            return entry
+    return {}
+
 # The shape drawn on a single blocked cell of the scene's own obstacles. Only affects
 # how the obstacle looks: a cell is blocked because it is in blocked_cells, whatever
 # is drawn on it.
@@ -651,7 +661,7 @@ func set_dynamic_pose(id: String, pose: String, occupied: Array[Vector2i] = [], 
         obstacles.append({"shape": d["shape"], "role": d["role"], "at": at, "footprint": footprint, "cells": cells, "dynamic": id})
     dynamic_log.append({"id": id, "pose": pose, "from": from_pose, "time": time})
     _refresh_dynamic_node(id, from_pose)
-    if announce:
+    if announce and not d.get("silent", false):
         dynamic_changed.emit([id])
     return true
 
@@ -680,7 +690,10 @@ func evaluate_dynamics(context: Dictionary, occupied: Array[Vector2i]) -> Array:
             if set_dynamic_pose(d["id"], target, occupied, float(context.get("time", 0.0)), false):
                 _dynamic_fired[key] = true
                 _dynamic_waiting.erase(key)
-                changed.append(d["id"])
+                # A SILENT obstacle changes the world without telling anyone: only a sensor
+                # can notice it. The change is still logged and drawn.
+                if not d.get("silent", false):
+                    changed.append(d["id"])
             else:
                 if not _dynamic_waiting.has(key):
                     dynamic_deferred += 1
