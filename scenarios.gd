@@ -22,6 +22,16 @@ extends RefCounted
 # the swarm plans again), "replacement" (the strategy after the first replan) and
 # "exceptions": {swarm size: keys that differ for that size}.
 #
+# A scenario can also schedule MOTE FAILURES (Phase 13): "failures" is a list of
+# {"mote": which, "trigger": a trigger as above}. "mote" is the id of the Mote to disable
+# (0, 1, 2... in the order the swarm created them), or "next" for the active Mote with the
+# lowest id. If the Mote named is already failed, the next active one after it takes its
+# place, so the choice never depends on anything but the ids. A time, waypoint or region
+# event fires once. A failure only happens when every Mote is on a cell center (never mid-glide).
+# Scheduled failures are limited to the scenarios that list them (only "failure" does). The F key
+# is NOT a scenario event: pressing F during a mission fails the next active Mote in EVERY scenario
+# (see swarm.gd), so no scenario needs to list it.
+#
 # A dynamic obstacle can be SILENT ("silent": true): when it changes, the world does NOT tell
 # anyone. Only the swarm's own sensors can notice it (Phase 12). Its change is still drawn,
 # and still logged.
@@ -58,14 +68,15 @@ const ROLE_SHAPES := {
 }
 
 # The order scenarios are listed in (and in the Inspector).
-const IDS: Array[String] = ["baseline", "warehouse", "debris", "corridor", "bridge", "dynamic", "surprise", "shapes", "large"]
+const IDS: Array[String] = ["baseline", "warehouse", "debris", "corridor", "bridge", "dynamic", "surprise", "failure", "shapes", "large"]
 
 # The Phase 10 checkboxes, as scenario ids (first one wins in a scene saved with several).
 const LEGACY_FLAGS := {
     "demo_bridge": "bridge",
     "demo_corridor": "corridor",
     "demo_shapes": "shapes",
-    "demo_large_map": "large"
+    "demo_large_map": "large",
+    "demo_failure": "failure"
 }
 
 const CORRIDOR_ROW := 6
@@ -101,6 +112,7 @@ static func definition(id: String, scene_columns: int = 24, scene_rows: int = 13
         "obstacles": [],
         "hazards": [],
         "dynamic": [],
+        "failures": [],
         "expected": {}
     }
     match id:
@@ -138,6 +150,14 @@ static func definition(id: String, scene_columns: int = 24, scene_rows: int = 13
             # The crate covers (13..14, 4..5), the row the route runs along. The swarm learns about it
             # only from its sensors (range 4), stops, and replans around it over the open ground.
             def["expected"] = {"outcome": "SUCCESS", "strategy": "FLEXIBLE", "replans": 1, "replacement": "FLEXIBLE", "needs_sensors": true}
+        "failure":
+            def["title"] = "MOTE FAILURE"
+            def["description"] = "The default map. Two seconds into the mission the Mote with id 2 fails and stays where it is, dimmed and crossed out. The swarm recovers with one Mote fewer and carries on around it. (Pressing F during a mission fails the next Mote in every scenario, this one included.)"
+            def["failures"] = [
+                {"mote": 2, "trigger": {"type": "time", "seconds": 2.0}}]
+            # One Mote is lost at 2.0 s, the swarm recovers, plans again from where it stands and
+            # succeeds with N - 1 Motes. Losing a Mote is not a replan (that is for obstacles).
+            def["expected"] = {"outcome": "SUCCESS", "strategy": "FLEXIBLE", "replans": 0, "failures": 1}
         "shapes":
             def["title"] = "SHAPES TEST"
             def["kind"] = "test"

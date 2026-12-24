@@ -123,3 +123,18 @@ Single-cell BFS (`find_path`) still exists and shares the same BFS code.
 - Keep GDScript simple. Comments explain the robotics or algorithm reasoning.
 - Do not add ROS, CUDA, PyTorch, C++, machine learning or hardware integration without explicit approval and a clear reason.
 - Do not commit or push unless explicitly asked.
+
+## Phase 13 — Mote Failure and Swarm Recovery
+
+Morphix now supports:
+
+- Deterministic Mote failures
+- Failed-Mote visual state
+- Active swarm-count tracking
+- Recovery and swarm reconfiguration
+- Replanning after Mote failure
+- `MOTE_FAILED`, `RECOVERING`, `NO_PATH`, and `STALLED` states
+- Failure and recovery metrics
+- Failure handling in bridge and corridor scenarios
+
+Phase 14 will focus on metrics collection, experiment runs, and an experiment dashboard.

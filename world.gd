@@ -40,7 +40,7 @@ const Shape := ObstacleScript.Shape
 # restarts the swarm. Setting it to one of the four older demo ids also ticks the
 # matching checkbox below, and ticking a checkbox sets the scenario, so there is
 # always exactly ONE scenario and the checkboxes never disagree with it.
-@export_enum("baseline", "warehouse", "debris", "corridor", "bridge", "dynamic", "surprise", "shapes", "large") var scenario := "baseline":
+@export_enum("baseline", "warehouse", "debris", "corridor", "bridge", "dynamic", "surprise", "failure", "shapes", "large") var scenario := "baseline":
     set = _set_scenario
 
 # The older demo checkboxes, kept as shortcuts for the scenario of the same name
@@ -56,6 +56,8 @@ const Shape := ObstacleScript.Shape
     set = _set_demo_shapes
 @export var demo_large_map := false:
     set = _set_demo_large_map
+@export var demo_failure := false:
+    set = _set_demo_failure
 
 # A modifier of the "large" scenario, not another scenario: it walls the goal in on
 # purpose, so there is a layout that no swarm can solve (the swarm must report
@@ -74,7 +76,7 @@ const Shape := ObstacleScript.Shape
 
 # The old checkbox names in priority order, for a scene saved with several on (the
 # first one on stays on). Maps each to its scenario id.
-const DEMO_FLAGS: Array[String] = ["demo_bridge", "demo_corridor", "demo_shapes", "demo_large_map"]
+const DEMO_FLAGS: Array[String] = ["demo_bridge", "demo_corridor", "demo_shapes", "demo_large_map", "demo_failure"]
 
 # The unsupported cells. Empty on the default map. Built together with
 # blocked_cells, so everything reads one final layout.
@@ -297,6 +299,30 @@ func cells_near(center: Vector2i, radius: int) -> Array[Vector2i]:
             steps[neighbor] = steps[cell] + 1
             found.append(neighbor)
     return found
+
+# Walking distance: how many steps it takes to walk from `center` to every free cell within
+# `max_steps` steps, going only through free cells (so around any obstacle, hazard or failed
+# Mote, never through it). {cell: steps}, the center itself is 0. Empty if the center is not
+# free. This is the same walk cells_near does, with the step counts kept.
+func walking_distances(center: Vector2i, max_steps: int) -> Dictionary:
+    var steps := {}
+    if not is_free(center):
+        return steps
+    steps[center] = 0
+    var queue: Array[Vector2i] = [center]
+    var head := 0
+    while head < queue.size():
+        var cell := queue[head]
+        head += 1
+        if steps[cell] == max_steps:
+            continue
+        for step in NEIGHBOR_STEPS:
+            var neighbor := cell + step
+            if steps.has(neighbor) or not is_free(neighbor):
+                continue
+            steps[neighbor] = steps[cell] + 1
+            queue.append(neighbor)
+    return steps
 
 # How many cells of the 3 x 3 block around `cell` (the cell itself included) a
 # Mote may stand on. 9 = open ground, 3 = a 1-wide corridor. It measures how
@@ -535,6 +561,12 @@ func _set_demo_large_map(value: bool) -> void:
     demo_large_map = value
     _checkbox_changed("large", value)
 
+func _set_demo_failure(value: bool) -> void:
+    if value == demo_failure:
+        return
+    demo_failure = value
+    _checkbox_changed("failure", value)
+
 func _set_large_map_sealed(value: bool) -> void:
     if value == large_map_sealed:
         return
@@ -576,6 +608,36 @@ func obstacle_entry_at(cell: Vector2i) -> Dictionary:
         if entry["cells"].has(cell):
             return entry
     return {}
+
+# ---- Failed Motes (Phase 13) ----
+# A Mote that has failed cannot move any more, so for everyone else it is an obstacle that
+# stands where it stopped. The Swarm calls this at the moment of the failure. The cell becomes
+# blocked and gets an entry in `obstacles` (role "failed_mote", no node: the dimmed Mote is
+# its own drawing), so blocked_cells is still exactly the union of the obstacles, BFS and the
+# arrangement search avoid it, no dynamic obstacle can land on it and the sensors report it.
+func add_failed_mote(cell: Vector2i, mote_id: int) -> bool:
+    if blocked_cells.has(cell) or not in_bounds(cell):
+        return false
+    blocked_cells.append(cell)
+    obstacles.append({"shape": Shape.SQUARE, "role": "failed_mote", "at": cell,
+        "footprint": Footprints.cells(Shape.SQUARE), "cells": [cell] as Array[Vector2i], "failed_mote": mote_id})
+    return true
+
+# Takes every failed-Mote cell out again (R does this, together with putting the Motes back).
+func clear_failed_motes() -> void:
+    for i in range(obstacles.size() - 1, -1, -1):
+        if obstacles[i].has("failed_mote"):
+            for cell in obstacles[i]["cells"]:
+                blocked_cells.erase(cell)
+            obstacles.remove_at(i)
+
+# The ids of the Motes whose failure is registered here.
+func failed_mote_ids() -> Array:
+    var ids: Array = []
+    for entry in obstacles:
+        if entry.has("failed_mote"):
+            ids.append(entry["failed_mote"])
+    return ids
 
 # The shape drawn on a single blocked cell of the scene's own obstacles. Only affects
 # how the obstacle looks: a cell is blocked because it is in blocked_cells, whatever

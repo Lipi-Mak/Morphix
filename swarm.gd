@@ -36,6 +36,7 @@ extends Node2D
 const MOTE_SCENE := preload("res://mote.tscn")
 const Pathfinder := preload("res://pathfinder.gd")
 const SensorSuite := preload("res://sensor_suite.gd")
+const Dynamics := preload("res://dynamics.gd")
 
 # Faint line joining Motes that are close together, so the group reads as one.
 const LINK_COLOR := Color(0.35, 0.88, 1.0, 0.35)
@@ -155,6 +156,10 @@ const FLEXIBLE_MIN_OPEN := 6
 #                  outside the supported range); no Motes exist, all input ignored
 #   REPLANNING     a dynamic obstacle made the route invalid: the swarm has stopped
 #                  and is choosing a strategy again; all input ignored
+#   MOTE_FAILED    a Mote has just failed (Phase 13): the swarm has stopped and the
+#                  failed Mote is shown for a moment; all input ignored
+#   RECOVERING     the swarm recounts its active Motes, picks a new center if needed,
+#                  closes up and then plans again with the Motes it has left; input ignored
 # R cancels every state and restores the starting swarm (and checks the spawn again).
 enum SwarmState {
     IDLE,
@@ -166,8 +171,21 @@ enum SwarmState {
     NO_PATH,
     STALLED,
     SPAWN_FAILED,
-    REPLANNING
+    REPLANNING,
+    MOTE_FAILED,
+    RECOVERING
 }
+# Phase 13. How long MOTE_FAILED lasts (so the failure can be seen and read), and how long
+# RECOVERING waits before it starts closing up.
+const FAILED_PAUSE := 0.8
+const RECOVER_PAUSE := 0.6
+# Closing up after a failure gives up after this many steps (one more per Mote, like the
+# other limits that grow with the swarm).
+const MAX_RECOVERY_STEPS := 10
+# How far from the old center a new center is looked for when the center cell itself failed.
+const RECENTER_SEARCH_RADIUS := 2
+# A swarm with fewer active Motes than this cannot go on (one Mote is not a swarm).
+const MIN_ACTIVE_MOTES := 2
 # How long REPLANNING lasts before the new strategy is chosen, in seconds, so the
 # invalidated route can be seen. A little longer than PLANNING_PAUSE.
 const REPLAN_PAUSE := 0.8
@@ -369,6 +387,46 @@ var _test_key_was_down := false
 # The drawing layer above the obstacles (see _ready).
 var _overlay: Node2D
 
+# ---- Mote failure and recovery (Phase 13) ----
+# A failed Mote leaves the lists of ACTIVE Motes (`motes`, `mote_cells`, `pending_cells`), so
+# every strategy, the group search and the sensors work with the smaller swarm without special
+# cases. It stays on screen (dimmed, red ring and cross) in `failed_motes`, and its cell is a
+# blocked cell in the world (role "failed_mote"), so no Mote ever enters it. Only R brings it back.
+var failed_motes: Array[Node2D] = []
+# Everything that failed, in order: {index, mote_id, cell, time, trigger, active_before,
+# active_after, anchor, state_before, strategy_before, formation_before, old_route_remaining}.
+var failure_log: Array[Dictionary] = []
+# One entry per recovery: {index, mote_id, active, anchor_before, anchor_after, recovery_steps,
+# from_strategy, to_strategy, outcome, new_route_length, explored}.
+var recovery_log: Array[Dictionary] = []
+var failure_count := 0
+var recovery_count := 0
+# True while a failure is being handled or the swarm is not complete any more.
+var degraded := false
+# Failure events that already fired ("index"), and events that are due but waiting for the
+# swarm to stand still on cell centers.
+var _failure_fired: Dictionary = {}
+var _failure_pending: Dictionary = {}
+var _failure_key_queued := false
+var _failure_key_was_down := false
+# Every press of F that is waiting for a safe cell boundary: the mission time of the press (0.0 in
+# manual mode, which has no mission clock). F is a global key, it does not depend on the scenario.
+var _manual_failure_requests: Array[float] = []
+# True while a due failure (F or scheduled) has to wait because failing that Mote now would leave
+# the bridge line over the hazard broken. `failure_deferred` counts how many times that happened.
+var failure_waiting := false
+var failure_deferred := 0
+# Set when the failure happened while driving by hand (recovery then ends in IDLE, no mission is
+# started) or while the swarm was leaving a bridge (recovery then finishes the bridge exit).
+var _recovery_manual := false
+var _recovery_finishing_bridge := false
+var failed_time_left := 0.0
+var recover_time_left := 0.0
+var _recovery_steps := 0
+var _recovery_from_strategy := ""
+var _recovery_anchor_before := Vector2i.ZERO
+var _recovery_centered := false
+
 # ---- Sensors (Phase 12) ----
 # A simplified model: ONE sensor suite at the swarm center (see sensor_suite.gd). It scans
 # the grid along short straight rays and along the next few cells of the route. The
@@ -539,7 +597,7 @@ func _spawn_cells_ok(cells: Array[Vector2i]) -> bool:
 # Makes exactly `count` Motes exist (replacing them if the count changed), each
 # with its own accent color.
 func _ensure_motes(count: int) -> void:
-    if motes.size() == count:
+    if motes.size() == count and failed_motes.is_empty():
         # Same Motes, but the cells may have changed size (demo_large_map).
         for mote in motes:
             mote.set_cell_scale(world.cell_size)
@@ -550,6 +608,7 @@ func _ensure_motes(count: int) -> void:
         mote.setup(world)
         mote.speed *= glide_speed_scale
         mote.accent_color = ACCENT_COLORS[i % ACCENT_COLORS.size()]
+        mote.mote_id = i
         add_child(mote)
         motes.append(mote)
 
@@ -558,6 +617,11 @@ func _remove_all_motes() -> void:
         remove_child(mote)
         mote.queue_free()
     motes.clear()
+    for mote in failed_motes:
+        if is_instance_valid(mote):
+            remove_child(mote)
+            mote.queue_free()
+    failed_motes.clear()
 
 # ---------- Per-frame control ----------
 
@@ -582,8 +646,17 @@ func _physics_process(delta: float) -> void:
         navigate_requested = true
 
     _update_mission_and_dynamics(delta)
+    _update_failure_triggers()
     if sensor_view:
         _refresh_sensor_reading()
+
+    # A failure waiting to happen is applied only when every Mote stands on a cell center.
+    # While the swarm is gliding that moment comes at the top of _choose_next_move. In the
+    # states that do not call it (planning, replanning, a failure already being handled) the
+    # swarm is standing still, so it can be applied here.
+    if not moving and _has_pending_failures() and _applies_failures_here():
+        if _apply_pending_failures():
+            return
 
     if moving:
         _advance_move(delta)
@@ -591,6 +664,10 @@ func _physics_process(delta: float) -> void:
         _tick_planning(delta)
     elif state == SwarmState.REPLANNING:
         _tick_replanning(delta)
+    elif state == SwarmState.MOTE_FAILED:
+        _tick_mote_failed(delta)
+    elif state == SwarmState.RECOVERING:
+        _tick_recovering(delta)
     else:
         _choose_next_move()
 
@@ -626,6 +703,7 @@ func reset_formation() -> void:
     finishing_bridge = false
     _clear_route()
     _reset_mission()
+    _reset_failures()
     world.reset_dynamics()
 
     var spawn_cells := _plan_spawn()
@@ -681,6 +759,10 @@ func _choose_next_move() -> bool:
     if state == SwarmState.SPAWN_FAILED:
         return false
 
+    # Every Mote is on a cell center here: the safe moment for a failure that is due.
+    if _has_pending_failures() and _apply_pending_failures():
+        return false
+
     # A dynamic obstacle changed. Every Mote is on a cell center here, so this is the
     # safe moment to look at the route. If it no longer works the swarm stays where it
     # is and plans again.
@@ -705,8 +787,10 @@ func _choose_next_move() -> bool:
             _start_planning()
             return false
 
-    if state == SwarmState.PLANNING:
+    if state == SwarmState.PLANNING or state == SwarmState.MOTE_FAILED:
         return false
+    if state == SwarmState.RECOVERING:
+        return _recovery_step()
     if state == SwarmState.RECONFIGURING:
         return _reconfigure_step()
 
@@ -824,7 +908,8 @@ func _begin_step(new_anchor: Vector2i, new_heading: Vector2i, new_cells: Array[V
 func _set_state(new_state: SwarmState) -> void:
     state = new_state
     if new_state != SwarmState.NO_PATH and new_state != SwarmState.STALLED \
-            and new_state != SwarmState.SPAWN_FAILED and new_state != SwarmState.REPLANNING:
+            and new_state != SwarmState.SPAWN_FAILED and new_state != SwarmState.REPLANNING \
+            and new_state != SwarmState.MOTE_FAILED and new_state != SwarmState.RECOVERING:
         status_note = ""
     if new_state == SwarmState.IDLE or new_state == SwarmState.MANUAL or new_state == SwarmState.SUCCESS \
             or new_state == SwarmState.NO_PATH or new_state == SwarmState.STALLED \
@@ -860,6 +945,10 @@ func _status_text() -> String:
             text = "SPAWN FAILED"
         SwarmState.REPLANNING:
             text = "REPLANNING"
+        SwarmState.MOTE_FAILED:
+            text = "MOTE FAILED"
+        SwarmState.RECOVERING:
+            text = "RECOVERING"
     if status_note != "":
         text += ": " + status_note
     return text
@@ -873,8 +962,10 @@ func _update_status() -> void:
         color = STATUS_GOOD_COLOR
     elif state == SwarmState.NO_PATH or state == SwarmState.STALLED or state == SwarmState.SPAWN_FAILED:
         color = STATUS_BAD_COLOR
-    elif state == SwarmState.REPLANNING:
+    elif state == SwarmState.REPLANNING or state == SwarmState.RECOVERING:
         color = STATUS_REPLAN_COLOR
+    elif state == SwarmState.MOTE_FAILED:
+        color = STATUS_BAD_COLOR
     status_label.add_theme_color_override("font_color", color)
 
     # The swarm count and the formation mode, small and always visible.
@@ -891,8 +982,12 @@ func _count_text() -> String:
     elif formation_mode == FormationMode.BRIDGE:
         mode_name = "BRIDGE"
     var text := "%d MOTES  %s" % [motes.size(), mode_name]
+    if not failed_motes.is_empty():
+        text = "%d OF %d MOTES  %s" % [motes.size(), motes.size() + failed_motes.size(), mode_name]
     if replan_count > 0:
         text += "   REPLANS %d" % replan_count
+    if failure_waiting:
+        text += "   FAILURE QUEUED"
     var title: String = world.scenario_definition.get("title", "")
     if title != "":
         text = title + "   " + text
@@ -1090,6 +1185,463 @@ func _on_dynamic_changed(ids: Array) -> void:
             _changed_ids.append(id)
     queue_redraw()
 
+# ---------- Mote failure and recovery (Phase 13) ----------
+# A Mote fails at a fixed, deterministic moment. Nothing is random. Two sources:
+#   - a failure event of the scenario (a time on the mission clock, a waypoint, a region). Only the
+#     "failure" scenario has them.
+#   - the F key, in EVERY scenario: it fails the next active Mote (lowest id) during a mission (or
+#     while driving by hand). With no mission running, F does nothing.
+#
+# What happens, in order:
+#   1. The failure waits until every Mote is on a cell center (never mid-glide), and, when the
+#      swarm is a bridge over a hazard, until failing that Mote leaves a valid anchored line
+#      (see _failure_is_safe). A failure that has to wait shows FAILURE QUEUED.
+#   2. The Mote leaves the ACTIVE lists, is dimmed and crossed out, and its cell becomes a
+#      blocked cell. MOTE_FAILED shows it for FAILED_PAUSE seconds, the others stand still.
+#   3. RECOVERING: recount the active Motes. If the center cell itself failed, pick a new
+#      center. If the rest are no longer one connected group, close up with ordinary one-cell
+#      steps. Then choose a strategy again with the Motes that are left (the same planner as
+#      at the start of a mission), reconfiguring if that strategy needs it.
+#   4. Continue to the goal, or end in NO_PATH or STALLED if nothing works.
+# A bridge over a hazard keeps its line: a Mote only fails there when the rest still stand in a valid
+# anchored line, and the recovery then resumes the crossing with the Motes that are left (or ends in
+# NO_PATH, line kept, if there are too few). No Mote is ever left over a hazard without support.
+
+# Records the F key. A real key press does the same. Tests without a keyboard call this.
+func press_failure_key() -> void:
+    _failure_key_queued = true
+
+# Puts everything about failures back to "none" (R and a layout change do this): the failed Motes
+# are removed from the scene and from the world, so a fresh full swarm can be created.
+func _reset_failures() -> void:
+    for mote in failed_motes:
+        if is_instance_valid(mote):
+            remove_child(mote)
+            mote.queue_free()
+    failed_motes.clear()
+    world.clear_failed_motes()
+    failure_log.clear()
+    recovery_log.clear()
+    failure_count = 0
+    recovery_count = 0
+    degraded = false
+    _failure_fired = {}
+    _failure_pending = {}
+    _failure_key_queued = false
+    _manual_failure_requests.clear()
+    failure_waiting = false
+    failure_deferred = 0
+    _recovery_manual = false
+    _recovery_finishing_bridge = false
+    failed_time_left = 0.0
+    recover_time_left = 0.0
+    _recovery_steps = 0
+    _recovery_from_strategy = ""
+    _recovery_centered = false
+
+# True if a failure (F or scheduled) is waiting for the swarm to stand on cell centers.
+func _has_pending_failures() -> bool:
+    return not _failure_pending.is_empty() or not _manual_failure_requests.is_empty()
+
+# Failures only happen during a mission, or while the swarm is driven by hand. After a failure that
+# happened in manual mode there is no mission, so the recovery states count as "by hand" too.
+func _failure_allowed() -> bool:
+    if motes.is_empty():
+        return false
+    if mission_active or state == SwarmState.MANUAL:
+        return true
+    return _recovery_manual and (state == SwarmState.MOTE_FAILED or state == SwarmState.RECOVERING)
+
+# Looks at the F key and at the scenario's failure events once per frame, and marks what is due.
+func _update_failure_triggers() -> void:
+    var key_down := Input.is_physical_key_pressed(KEY_F)
+    if key_down and not _failure_key_was_down:
+        _failure_key_queued = true
+    _failure_key_was_down = key_down
+
+    # F works in every scenario. A press with no mission running (and not driving by hand) is dropped.
+    if _failure_key_queued:
+        _failure_key_queued = false
+        if _failure_allowed():
+            _manual_failure_requests.append(mission_time if mission_active else 0.0)
+
+    var failures: Array = world.scenario_definition.get("failures", [])
+    if failures.is_empty():
+        return
+    var context := {"mission_active": mission_active, "time": mission_time, "anchor": anchor_cell}
+    for i in failures.size():
+        var event: Dictionary = failures[i]
+        if _failure_fired.has(i) and not Dynamics.repeats(event):
+            continue
+        if _failure_pending.has(i):
+            continue
+        if Dynamics.trigger_met(event["trigger"], context):
+            _failure_pending[i] = mission_time
+
+# True in the states that do not pass through _choose_next_move while the swarm stands still.
+func _applies_failures_here() -> bool:
+    return state == SwarmState.PLANNING or state == SwarmState.REPLANNING \
+        or state == SwarmState.MOTE_FAILED or state == SwarmState.RECOVERING
+
+# The safe-boundary rule. A failed Mote's body becomes a solid cell, so a failure must never leave a
+# Mote hanging over a hazard with nothing holding it up:
+#   - Nobody is over a hazard, and this Mote is on solid ground: always safe.
+#   - The swarm is a bridge with Motes over the hazard: safe only if this Mote stands on solid
+#     ground AND the Motes that stay form one straight, contiguous line along the bridge direction
+#     that is still anchored on solid ground (World.bridge_line_valid). That means the Mote is an
+#     END of the line. A Mote in the middle, or one over the hazard, has to wait.
+# An unsafe failure is not dropped: it stays queued and is tried again at every cell boundary.
+func _failure_is_safe(mote: Node2D) -> bool:
+    var index := motes.find(mote)
+    var cell: Vector2i = mote_cells[index]
+    if not _any_mote_over_hazard() and not world.is_hazard(cell):
+        return true
+    if world.is_hazard(cell):
+        return false
+    var rest: Array[Vector2i] = mote_cells.duplicate()
+    rest.remove_at(index)
+    if rest.is_empty():
+        return false
+    var front := _line_front_of(rest, bridge_direction)
+    return not front.is_empty() and world.bridge_line_valid(front[0], bridge_direction, rest.size())
+
+func _set_failure_waiting(value: bool) -> void:
+    if value == failure_waiting:
+        return
+    failure_waiting = value
+    if value:
+        failure_deferred += 1
+    _update_status()
+
+# Applies every failure that is due, if the swarm is standing on cell centers and it is safe.
+# Scheduled events go first (in order), then F presses, one Mote each. Returns true if a Mote
+# failed (the swarm is then in MOTE_FAILED, or STALLED when none is left).
+func _apply_pending_failures() -> bool:
+    if not _failure_allowed():
+        _failure_pending.clear()      # a failure only happens during a mission or by hand
+        _manual_failure_requests.clear()
+        _set_failure_waiting(false)
+        return false
+    if moving:
+        return false
+    var failures: Array = world.scenario_definition.get("failures", [])
+    var applied := false
+    var waiting := false
+    var indexes := _failure_pending.keys()
+    indexes.sort()
+    for i in indexes:
+        var event: Dictionary = failures[i]
+        var mote := _pick_failing_mote(event["mote"])
+        if mote != null and not _failure_is_safe(mote):
+            waiting = true
+            break
+        var requested: float = _failure_pending[i]
+        _failure_pending.erase(i)
+        _failure_fired[i] = true
+        if mote == null:
+            continue
+        _fail_mote(mote, event["trigger"], requested)
+        applied = true
+    while not waiting and not _manual_failure_requests.is_empty():
+        var next_mote := _pick_failing_mote("next")
+        if next_mote == null:
+            _manual_failure_requests.clear()
+            break
+        if not _failure_is_safe(next_mote):
+            waiting = true
+            break
+        var pressed: float = _manual_failure_requests.pop_front()
+        _fail_mote(next_mote, {"type": "key", "key": "F"}, pressed)
+        applied = true
+    _set_failure_waiting(waiting)
+    return applied
+
+# Which Mote fails: the active Mote with the lowest id that is at least `wanted` (an id, or
+# "next" for any), or the lowest active id if there is none. Deterministic, ids never change.
+func _pick_failing_mote(wanted) -> Node2D:
+    var minimum := -1
+    if not (wanted is String):
+        minimum = int(wanted)
+    var best: Node2D = null
+    var lowest: Node2D = null
+    for mote in motes:
+        if lowest == null or mote.mote_id < lowest.mote_id:
+            lowest = mote
+        if mote.mote_id >= minimum and (best == null or mote.mote_id < best.mote_id):
+            best = mote
+    return best if best != null else lowest
+
+# One Mote stops working. See the header above.
+func _fail_mote(mote: Node2D, trigger: Dictionary, requested_time := 0.0) -> void:
+    var index := motes.find(mote)
+    var cell: Vector2i = mote_cells[index]
+    var entry := {
+        "index": failure_count + 1,
+        "mote_id": mote.mote_id,
+        "cell": cell,
+        # The mission clock (0.0 in manual mode, which has no clock) and the clock when the
+        # failure was asked for. They differ when the failure had to wait for a safe boundary.
+        "time": mission_time if mission_active else 0.0,
+        "requested_time": requested_time,
+        "during_mission": mission_active,
+        "trigger": trigger,
+        "active_before": motes.size(),
+        "active_after": motes.size() - 1,
+        "anchor": anchor_cell,
+        "state_before": SwarmState.keys()[state],
+        "strategy_before": strategy_name,
+        "formation_before": FormationMode.keys()[formation_mode],
+        "old_route_remaining": maxi(0, route.size() - route_index)}
+
+    # It leaves the active lists (all of them are parallel to each other).
+    motes.remove_at(index)
+    mote_cells.remove_at(index)
+    pending_cells = mote_cells.duplicate()
+    # Remember how the swarm has to carry on afterwards (see _finish_recovery).
+    if state == SwarmState.MANUAL:
+        _recovery_manual = true
+    if finishing_bridge:
+        _recovery_finishing_bridge = true
+    # A bridge plan was made for the full line: it is void.
+    bridge_targets.clear()
+    bridge_assignment.clear()
+    finishing_bridge = false
+    # A bridge plan that has not put anybody over the hazard yet is void: go back to a plain
+    # formation. (With Motes over the hazard the bridge line stays, the safe-boundary rule has
+    # made sure it is still a valid anchored line: see _recovery_step.)
+    if formation_mode == FormationMode.BRIDGE and not _any_mote_over_hazard() and not world.is_hazard(cell):
+        formation_mode = FormationMode.FLEXIBLE
+
+    failed_motes.append(mote)
+    mote.fail()
+    world.add_failed_mote(cell, mote.mote_id)
+    for other in motes:
+        other.finish_move()
+    moving = false
+    _clear_route()
+    reconfig_steps = 0
+    regroup_steps = 0
+    settled = true
+    _layout_dirty = false
+
+    failure_count += 1
+    failure_log.append(entry)
+    degraded = true
+    failed_time_left = FAILED_PAUSE
+    status_note = "Mote %d lost at %s, %d of %d active" % [mote.mote_id, cell, motes.size(), motes.size() + failed_motes.size()]
+    _set_state(SwarmState.MOTE_FAILED)
+    print("Swarm: MOTE FAILED (%d) - Mote %d at %s during %s (%s), %d of %d Motes active." % [
+        failure_count, mote.mote_id, cell, entry["state_before"], entry["formation_before"], motes.size(), motes.size() + failed_motes.size()])
+    queue_redraw()
+    if _overlay != null:
+        _overlay.queue_redraw()
+
+func _tick_mote_failed(delta: float) -> void:
+    failed_time_left -= delta
+    if failed_time_left <= 0.0:
+        _begin_recovery()
+
+func _begin_recovery() -> void:
+    recover_time_left = RECOVER_PAUSE
+    _recovery_steps = 0
+    _recovery_centered = false
+    _recovery_from_strategy = failure_log.back()["strategy_before"]
+    _recovery_anchor_before = anchor_cell
+    status_note = "%d of %d Motes active" % [motes.size(), motes.size() + failed_motes.size()]
+    _set_state(SwarmState.RECOVERING)
+    print("Swarm: RECOVERING - %d of %d Motes active." % [motes.size(), motes.size() + failed_motes.size()])
+    queue_redraw()
+
+func _tick_recovering(delta: float) -> void:
+    if recover_time_left > 0.0:
+        recover_time_left -= delta
+        return
+    _recovery_step()
+
+# One step of recovery, called when every Mote is on a cell center. Returns true if the Motes
+# started to glide (closing up).
+func _recovery_step() -> bool:
+    var count := motes.size()
+    if count < MIN_ACTIVE_MOTES:
+        _recovery_fail(SwarmState.STALLED, "only %d active Mote%s left, a swarm needs at least %d to go on" % [count, "" if count == 1 else "s", MIN_ACTIVE_MOTES])
+        return false
+    # Motes over a hazard are held up by the bridge line. _failure_is_safe only lets a Mote fail when
+    # the rest still stand in a valid anchored line, so the line is kept as it is: no re-centering and
+    # no closing up (nobody may walk over a hazard). The planner then resumes the crossing from that
+    # line, or ends in NO_PATH (line kept) if there are too few Motes for the gap that is left.
+    if _any_mote_over_hazard():
+        var front := _existing_line_front(bridge_direction)
+        if front.is_empty() or not world.bridge_line_valid(front[0], bridge_direction, count):
+            _recovery_fail(SwarmState.STALLED, "the bridge line is no longer valid after the failure, so the Motes stay where they are")
+            return false
+        anchor_cell = front[0]
+        pending_anchor = anchor_cell
+        heading = bridge_direction
+        return _finish_recovery()
+    if world.is_hazard(failure_log.back()["cell"]):
+        _recovery_fail(SwarmState.STALLED, "a Mote failed over the hazard: the line is broken and the Motes stay where they are")
+        return false
+    # A swarm that was leaving a bridge gathers around the goal in _finish_bridge, from wherever
+    # the Motes stand, so there is nothing to re-center or close up here.
+    if _recovery_finishing_bridge:
+        return _finish_recovery()
+
+    # 1. If the center cell itself is the failed Mote, or its body cut the group so that some
+    #    Motes are now too far to WALK to the center, the group needs a new center.
+    if not _recovery_centered:
+        _recovery_centered = true
+        if not world.is_free(anchor_cell) or not _recovery_in_region():
+            var center := _choose_recovery_center()
+            if center == NO_RECOVERY_CENTER:
+                _recovery_fail(SwarmState.STALLED, "the %d Motes that are left cannot regroup around a new center near %s" % [count, anchor_cell])
+                return false
+            anchor_cell = center
+            pending_anchor = center
+
+    # 2. If the rest are not one connected group around the center, close up.
+    if not _recovery_settled():
+        var arrangement := _best_arrangement(anchor_cell, heading, 0)
+        _recovery_steps += 1
+        if arrangement.is_empty() or arrangement == mote_cells or _recovery_steps > MAX_RECOVERY_STEPS + count:
+            _recovery_fail(SwarmState.STALLED, "the %d Motes that are left could not close up into one connected group" % count)
+            return false
+        return _begin_step(anchor_cell, heading, arrangement)
+
+    # 3. Plan again with the Motes that are left.
+    return _finish_recovery()
+
+const NO_RECOVERY_CENTER := Vector2i(-100000, -100000)
+
+# True if every active Mote is inside the cohesion region of the center (reachable by walking
+# within cohesion_radius steps, around the failed Mote).
+func _recovery_in_region() -> bool:
+    var near: Array[Vector2i] = world.cells_near(anchor_cell, cohesion_radius)
+    if near.is_empty():
+        return false
+    for cell in mote_cells:
+        if not near.has(cell):
+            return false
+    return true
+
+# True if the active Motes are one linked group, all inside the cohesion region of the center.
+func _recovery_settled() -> bool:
+    return _recovery_in_region() and _is_linked(mote_cells)
+
+# The new center after a failure: a free cell within RECENTER_SEARCH_RADIUS of the old one that
+# every remaining Mote can WALK to (around the failed Mote) and that has room for the swarm.
+# It prefers the cell that is closest to all the Motes by walking: smallest longest walk, then
+# smallest total walk, then nearest the old center, then a fixed order by row and column.
+func _choose_recovery_center() -> Vector2i:
+    var count := motes.size()
+    var best := NO_RECOVERY_CENTER
+    var best_key: Array = []
+    var radius := RECENTER_SEARCH_RADIUS
+    for dx in range(-radius, radius + 1):
+        for dy in range(-radius, radius + 1):
+            if abs(dx) + abs(dy) > radius:
+                continue
+            var candidate := anchor_cell + Vector2i(dx, dy)
+            if not world.is_free(candidate) or not world.cluster_fits(candidate, count, cohesion_radius):
+                continue
+            var walk: Dictionary = world.walking_distances(candidate, cohesion_radius + count)
+            var reachable := true
+            var farthest := 0
+            var total := 0
+            for cell in mote_cells:
+                if not walk.has(cell):
+                    reachable = false
+                    break
+                farthest = maxi(farthest, walk[cell])
+                total += walk[cell]
+            if not reachable:
+                continue
+            var key := [farthest, total, abs(dx) + abs(dy), candidate.y, candidate.x]
+            if best_key.is_empty() or _key_less(key, best_key):
+                best = candidate
+                best_key = key
+    return best
+
+func _key_less(a: Array, b: Array) -> bool:
+    for i in a.size():
+        if a[i] != b[i]:
+            return a[i] < b[i]
+    return false
+
+# The Motes are one group around a valid center: choose a strategy again, exactly as at the
+# start of a mission, and carry on.
+# Returns true if the Motes started to glide.
+func _finish_recovery() -> bool:
+    var entry := {
+        "index": recovery_count + 1,
+        "failure": failure_count,
+        "mote_id": failure_log.back()["mote_id"],
+        "active": motes.size(),
+        "anchor_before": _recovery_anchor_before,
+        "anchor_after": anchor_cell,
+        "recovery_steps": _recovery_steps,
+        "from_strategy": _recovery_from_strategy}
+    flexible_explored = 0
+    compact_explored = 0
+    bridge_explored = 0
+    status_note = ""
+
+    # Driving by hand: there is no mission to plan, the swarm just stands still with the Motes
+    # that are left and the user drives on.
+    if _recovery_manual:
+        _recovery_manual = false
+        _recovery_finishing_bridge = false
+        entry["outcome"] = "IDLE"
+        entry["to_strategy"] = ""
+        entry["new_route_length"] = 0
+        entry["explored"] = [0, 0, 0]
+        recovery_count += 1
+        recovery_log.append(entry)
+        settled = true
+        _set_state(SwarmState.IDLE)
+        print("Swarm: recovery %d finished by hand with %d Motes, IDLE." % [recovery_count, motes.size()])
+        queue_redraw()
+        return false
+
+    # A swarm that was leaving the bridge line carries on with that (so GOAL REACHED is only shown
+    # once the final formation has settled), any other swarm plans again.
+    var leaving_bridge := _recovery_finishing_bridge
+    _recovery_finishing_bridge = false
+    if leaving_bridge:
+        _finish_bridge()
+    else:
+        _run_planner()
+
+    var found := state != SwarmState.NO_PATH and state != SwarmState.STALLED
+    entry["outcome"] = SwarmState.keys()[state]
+    entry["to_strategy"] = strategy_name if found else ""
+    entry["new_route_length"] = route.size() if found else 0
+    entry["explored"] = [flexible_explored, compact_explored, bridge_explored]
+    recovery_count += 1
+    recovery_log.append(entry)
+    print("Swarm: recovery %d finished: %s -> %s with %d Motes, %s." % [recovery_count, _recovery_from_strategy, entry["to_strategy"] if found else "no strategy", motes.size(), entry["outcome"]])
+    queue_redraw()
+    return moving
+
+# Recovery is impossible: say why, keep the arrangement as it is.
+func _recovery_fail(failure_state: SwarmState, reason: String) -> void:
+    var entry := {
+        "index": recovery_count + 1,
+        "failure": failure_count,
+        "mote_id": failure_log.back()["mote_id"],
+        "active": motes.size(),
+        "anchor_before": _recovery_anchor_before,
+        "anchor_after": anchor_cell,
+        "recovery_steps": _recovery_steps,
+        "from_strategy": _recovery_from_strategy,
+        "outcome": SwarmState.keys()[failure_state],
+        "to_strategy": "",
+        "new_route_length": 0,
+        "explored": [0, 0, 0],
+        "reason": reason}
+    recovery_count += 1
+    recovery_log.append(entry)
+    _fail(failure_state, reason)
+
 # ---------- Sensors ----------
 # The sensors LOOK, they never move anything. Everything here either reads the grid through
 # the sensor suite or decides whether to ask for a replan. See sensor_suite.gd for the model.
@@ -1211,7 +1763,7 @@ func _update_sensor_label() -> void:
         if state == SwarmState.REPLANNING and _sensor_alert != "":
             focus = _replan_focus
         if not focus.is_empty():
-            var what: String = focus["role"] if focus["role"] != "" and focus["role"] != "unknown" else focus["type"].to_lower()
+            var what: String = focus["role"].replace("_", " ") if focus["role"] != "" and focus["role"] != "unknown" else focus["type"].to_lower()
             if focus["type"] == "DYNAMIC":
                 what += " (dynamic)"
             if focus["source"] == "ROUTE":
@@ -1492,8 +2044,13 @@ func _bridge_start_fronts(direction: Vector2i, count: int) -> Array[Vector2i]:
 # If the Motes already stand in one straight, contiguous line along `direction`,
 # returns [its front cell], otherwise [].
 func _existing_line_front(direction: Vector2i) -> Array[Vector2i]:
+    return _line_front_of(mote_cells, direction)
+
+# The same for any list of cells: [front cell] if they form one straight, contiguous line along
+# `direction`, otherwise [].
+func _line_front_of(cells: Array[Vector2i], direction: Vector2i) -> Array[Vector2i]:
     var result: Array[Vector2i] = []
-    var ordered: Array[Vector2i] = mote_cells.duplicate()
+    var ordered: Array[Vector2i] = cells.duplicate()
     ordered.sort_custom(func(a: Vector2i, b: Vector2i) -> bool:
         return a.x * direction.x + a.y * direction.y < b.x * direction.x + b.y * direction.y)
     for i in range(1, ordered.size()):
@@ -1663,7 +2220,7 @@ func _bridge_shift(step: Vector2i) -> Array[Vector2i]:
 func _hard_radius() -> int:
     if formation_mode == FormationMode.BRIDGE:
         return cohesion_radius + BRIDGE_START_SEARCH_RADIUS + motes.size()
-    if formation_mode == FormationMode.COMPACT and state != SwarmState.RECONFIGURING:
+    if formation_mode == FormationMode.COMPACT and state != SwarmState.RECONFIGURING and state != SwarmState.RECOVERING:
         return _compact_plan_radius() + 1
     return cohesion_radius
 
@@ -1780,7 +2337,7 @@ func _best_arrangement(center: Vector2i, step_heading: Vector2i, move_cost: int 
             var cell := mote_cells[i] + step
             if region.has(cell):
                 cell_options.append(cell)
-            elif outside and catch_up.has(cell) and _cell_gap(cell, center) < _cell_gap(mote_cells[i], center):
+            elif outside and catch_up.has(cell) and _is_closer(context, cell, mote_cells[i], center):
                 cell_options.append(cell)
         if cell_options.is_empty():
             return result    # this Mote cannot get anywhere near the center
@@ -1796,6 +2353,14 @@ func _best_arrangement(center: Vector2i, step_heading: Vector2i, move_cost: int 
 
     result.assign(best["cells"])
     return result
+
+# True if `cell` is closer to the center than `current` is: by walking distance when there is a
+# walking map (recovering), by straight grid distance otherwise (after a bridge crossing).
+func _is_closer(context: Dictionary, cell: Vector2i, current: Vector2i, center: Vector2i) -> bool:
+    var walk: Dictionary = context.get("walk", {})
+    if walk.is_empty():
+        return _cell_gap(cell, center) < _cell_gap(current, center)
+    return walk.get(cell, 1 << 20) < walk.get(current, 1 << 20)
 
 # Everything the score needs: the allowed cells around `center` (with their wall
 # contacts), the formation mode's settings, and the cost of moving. The hard rules
@@ -1824,11 +2389,24 @@ func _scoring_context(center: Vector2i, step_heading: Vector2i, move_cost: int, 
     # Catch-up cells (see _best_arrangement): free cells just beyond the region.
     # Only while the swarm gathers into its final formation after a bridge.
     var catch_up := {}
+    var walk := {}
     if finishing_bridge:
         for cell in world.cells_near(center, radius + motes.size()):
             if not region.has(cell):
                 catch_up[cell] = _wall_contacts(cell)
-    var context := {"center": score_center, "heading": step_heading, "region": region, "catch_up": catch_up,
+    elif state == SwarmState.RECOVERING:
+        # After a failure the failed Mote's body can cut the group in two, and the Motes on the
+        # far side have to WALK AROUND it. So while recovering, distance to the center is the
+        # walking distance (around obstacles), and a Mote outside the region may step to any free
+        # cell that is closer to the center by walking.
+        walk = world.walking_distances(center, radius + motes.size())
+        for cell in walk:
+            if not region.has(cell):
+                catch_up[cell] = _wall_contacts(cell)
+    var context := {"center": score_center, "heading": step_heading, "region": region, "catch_up": catch_up, "walk": walk,
+        # A group that is already split cannot become linked in one step, so while it is split the
+        # recovery may take steps that leave it unlinked. Once it is linked, it must stay linked.
+        "allow_unlinked": state == SwarmState.RECOVERING and not _is_linked(mote_cells),
         "move_cost": move_cost, "must_move": must_move, "ideal_gap": _ideal_gap(),
         "compact_zone": compact_zone,
         "one_sided_spacing": formation_mode == FormationMode.COMPACT and motes.size() > SPACING_TWO_SIDED_MAX}
@@ -1893,7 +2471,7 @@ func _is_legal(cells: Array[Vector2i], context: Dictionary) -> bool:
         for j in range(i + 1, cells.size()):
             if cells[i] == mote_cells[j] and cells[j] == mote_cells[i] and cells[i] != mote_cells[i]:
                 return false
-    if not _is_linked(cells):
+    if not _is_linked(cells) and not context.get("allow_unlinked", false):
         return false
     if context["must_move"] and _count_movers(cells) == 0:
         return false
@@ -1941,6 +2519,11 @@ func _cell_cost(index: int, cell: Vector2i, context: Dictionary) -> int:
     var compact_zone: Dictionary = context.get("compact_zone", {})
     var offset := cell - center
     var cost := CENTER_WEIGHT * offset.length_squared()
+    var walk: Dictionary = context.get("walk", {})
+    if not walk.is_empty():
+        # recovering: how far it is to WALK to the center, around the failed Mote
+        var steps: int = walk.get(cell, 100)
+        cost = CENTER_WEIGHT * steps * steps
     if not compact_zone.is_empty() and not compact_zone.has(cell):
         cost += COMPACT_PULL
     cost += AHEAD_WEIGHT * max(0, offset.x * step_heading.x + offset.y * step_heading.y)

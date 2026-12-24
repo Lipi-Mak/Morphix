@@ -4,9 +4,12 @@ extends CharacterBody2D
 # pixel position. It does NOT read input and does NOT decide where to go.
 # The Swarm (swarm.gd) makes every decision and tells each Mote what to do.
 
+# FAILED (Phase 13) is appended last so the older state numbers do not change. A failed
+# Mote never moves again until R: it is dimmed, outlined in red and marked with a cross.
 enum MoteState {
     IDLE,
-    MOVING
+    MOVING,
+    FAILED
 }
 
 @export var radius := 14.0
@@ -14,7 +17,21 @@ enum MoteState {
 @export var idle_color := Color("#59E1FF")
 @export var moving_color := Color("#FFD166")
 
+# How a failed Mote looks: a dull gray-blue body (so it is clearly not cyan or yellow),
+# a red ring and a red cross. The red is the same one the status line uses for failures.
+const FAILED_COLOR := Color("#475066")
+const FAILED_MARK_COLOR := Color(1.0, 0.45, 0.45)
+# A ring that grows and fades for this long when the Mote fails, to draw the eye.
+const FAIL_FLASH_SECONDS := 1.0
+
 var current_state: MoteState = MoteState.IDLE
+
+# Which Mote this is, counting from 0 in the order the swarm created them. It stays the
+# same for the whole life of the Mote, even when others fail and the swarm's lists shrink.
+var mote_id := -1
+
+# Seconds of the failure flash still to show.
+var _fail_flash_left := 0.0
 
 # A subtle accent for this Mote's outer ring, so the Motes of a larger swarm can be
 # told apart. The Swarm sets it. The fill still shows the state: cyan when
@@ -55,10 +72,32 @@ func set_cell_scale(cell_size: float) -> void:
     queue_redraw()
 
 func _ready() -> void:
+    set_process(false)
+    queue_redraw()
+
+# The Mote is disabled for good (until R). It stops where it is and takes no more
+# commands: every command below is ignored once it has failed.
+func fail() -> void:
+    start_delay_left = 0.0
+    target_position = position
+    _fail_flash_left = FAIL_FLASH_SECONDS
+    set_process(true)
+    _set_state(MoteState.FAILED)
+    queue_redraw()
+
+func is_failed() -> bool:
+    return current_state == MoteState.FAILED
+
+func _process(delta: float) -> void:
+    _fail_flash_left = maxf(0.0, _fail_flash_left - delta)
+    if _fail_flash_left == 0.0:
+        set_process(false)
     queue_redraw()
 
 # Jumps to a cell center and becomes IDLE. Cancels any glide in progress.
 func place_at(cell_center: Vector2) -> void:
+    if is_failed():
+        return
     position = cell_center
     target_position = cell_center
     start_delay_left = 0.0
@@ -68,6 +107,8 @@ func place_at(cell_center: Vector2) -> void:
 # Swarm has already checked the move is legal, so no validation happens here.
 # The Mote counts as MOVING from the moment it is told to go.
 func begin_move_to(cell_center: Vector2, start_delay: float = 0.0) -> void:
+    if is_failed():
+        return
     target_position = cell_center
     start_delay_left = start_delay
     _set_state(MoteState.MOVING)
@@ -76,6 +117,8 @@ func begin_move_to(cell_center: Vector2, start_delay: float = 0.0) -> void:
 # overshoots, so the Mote lands exactly on the cell center.
 # Returns true once it is on the target.
 func step_move(delta: float) -> bool:
+    if is_failed():
+        return true
     if start_delay_left > 0.0:
         start_delay_left -= delta
         return position == target_position
@@ -84,15 +127,23 @@ func step_move(delta: float) -> bool:
 
 # Called by the Swarm when the group has stopped.
 func finish_move() -> void:
+    if is_failed():
+        return
     start_delay_left = 0.0
     _set_state(MoteState.IDLE)
 
 func _set_state(new_state: MoteState) -> void:
+    if is_failed() and new_state != MoteState.FAILED:
+        return          # a failed Mote stays failed
     if new_state != current_state:
         current_state = new_state
         queue_redraw()
 
 func _draw() -> void:
+    if current_state == MoteState.FAILED:
+        _draw_failed()
+        return
+
     var current_color := idle_color
 
     if current_state == MoteState.MOVING:
@@ -110,3 +161,16 @@ func _draw() -> void:
         maxf(1.5, 2.0 * _cell_scale),
         true
     )
+
+# The failed look: dull body, dimmed accent ring, a red ring and a red cross, plus a
+# growing, fading ring for a moment right after the failure.
+func _draw_failed() -> void:
+    draw_circle(Vector2.ZERO, radius, FAILED_COLOR)
+    var line := maxf(1.5, 2.0 * _cell_scale)
+    draw_arc(Vector2.ZERO, radius + 2.0 * _cell_scale, 0.0, TAU, 32, FAILED_MARK_COLOR, line, true)
+    var arm := radius * 0.55
+    draw_line(Vector2(-arm, -arm), Vector2(arm, arm), FAILED_MARK_COLOR, line * 1.3, true)
+    draw_line(Vector2(-arm, arm), Vector2(arm, -arm), FAILED_MARK_COLOR, line * 1.3, true)
+    if _fail_flash_left > 0.0:
+        var progress := 1.0 - _fail_flash_left / FAIL_FLASH_SECONDS
+        draw_arc(Vector2.ZERO, radius * (1.4 + 1.6 * progress), 0.0, TAU, 48, Color(FAILED_MARK_COLOR, 1.0 - progress), line, true)
