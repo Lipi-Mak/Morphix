@@ -6,6 +6,7 @@ const MetricsScript := preload("res://metrics.gd")
 
 var swarm: Node
 var world: Node
+var coordinator: Node
 var panel: PanelContainer
 var status_badge: Label
 var summary_label: Label
@@ -14,6 +15,7 @@ var events_label: Label
 func _ready() -> void:
 	swarm = get_parent().get_node("Swarm")
 	world = get_parent().get_node("World")
+	coordinator = get_parent().get_node_or_null("MultiSwarmCoordinator")
 	_build_ui()
 	visible = false
 
@@ -93,6 +95,9 @@ func _build_ui() -> void:
 	column.add_child(hint)
 
 func _refresh() -> void:
+	if coordinator != null and coordinator.active:
+		_refresh_multi()
+		return
 	if swarm == null or not is_instance_valid(swarm) or not (swarm.metrics is MetricsScript):
 		return
 	var record: Dictionary = swarm.metrics.display_record()
@@ -136,6 +141,23 @@ func _refresh() -> void:
 	for event in events.slice(maxi(0, events.size() - 8), events.size()):
 		event_lines.append("• " + str(event))
 	events_label.text = "\n".join(event_lines)
+
+func _refresh_multi() -> void:
+	var overall: Dictionary = coordinator.overall_metrics.overall_current
+	var lines: Array[String] = ["SCENARIO   MULTI-SWARM", "SWARMS     2 coordinated groups"]
+	for group in coordinator.swarms:
+		var record: Dictionary = group.metrics.display_record()
+		lines.append("SWARM %s   %s  •  %d/%d active  •  path %d  •  replans %d  •  waits %d" % [
+			group.swarm_id, record.get("result", group.state_name()), record.get("final_active_motes", group.motes.size()),
+			record.get("initial_motes", group.motes.size()), record.get("path_length", 0), record.get("replans", 0),
+			record.get("conflict_waits", 0)])
+	lines.append("OVERALL    %s  •  %d/%d successful  •  conflict waits %d  •  conflict replans %d" % [
+		overall.get("result", "RUNNING"), overall.get("successful_swarms", 0), overall.get("swarm_count", 2),
+		overall.get("conflict_waits", 0), overall.get("swarm_conflict_replans", 0)])
+	summary_label.text = "\n".join(lines)
+	status_badge.text = "MULTI-SWARM  •  " + str(overall.get("result", "RUNNING"))
+	status_badge.add_theme_color_override("font_color", Color("#FFD166") if overall.get("result", "RUNNING") == "RUNNING" else Color("#4ADE80"))
+	events_label.text = "• Coordinator reserves current and pending Mote cells\n• BFS navigation remains independent per swarm"
 
 func _causes_text(causes: Dictionary) -> String:
 	if causes.is_empty():

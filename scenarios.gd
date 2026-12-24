@@ -68,7 +68,7 @@ const ROLE_SHAPES := {
 }
 
 # The order scenarios are listed in (and in the Inspector).
-const IDS: Array[String] = ["baseline", "warehouse", "debris", "corridor", "bridge", "dynamic", "surprise", "failure", "shapes", "large"]
+const IDS: Array[String] = ["baseline", "warehouse", "debris", "corridor", "bridge", "dynamic", "surprise", "failure", "shapes", "large", "multi_swarm"]
 
 # The Phase 10 checkboxes, as scenario ids (first one wins in a scene saved with several).
 const LEGACY_FLAGS := {
@@ -113,6 +113,7 @@ static func definition(id: String, scene_columns: int = 24, scene_rows: int = 13
         "hazards": [],
         "dynamic": [],
         "failures": [],
+        "swarm_setups": [],
         "expected": {}
     }
     match id:
@@ -187,6 +188,18 @@ static func definition(id: String, scene_columns: int = 24, scene_rows: int = 13
                     _o(Shape.RECTANGLE, Vector2i(27, 12), Vector2i(5, 1), "test"),
                     _o(Shape.RECTANGLE, Vector2i(27, 9), Vector2i(1, 3), "test")]
                 def["expected"] = {"outcome": "NO_PATH", "replans": 0}
+        "multi_swarm":
+            def["title"] = "MULTI-SWARM"
+            def["description"] = "Two deterministic swarms cross the default map with separate goals and coordinated reservations."
+            def["start"] = Vector2i(3, 3)
+            def["goal"] = Vector2i(20, 9)
+            def["swarm_setups"] = [
+                {"id": "A", "start": Vector2i(3, 3), "goal": Vector2i(20, 9), "size": 3,
+                    "color": Color("#59E1FF"), "route_color": Color("#8B7BFF")},
+                {"id": "B", "start": Vector2i(20, 3), "goal": Vector2i(3, 9), "size": 3,
+                    "color": Color("#FF9EC7"), "route_color": Color("#FFB86B")}
+            ]
+            def["expected"] = {"outcome": "SUCCESS", "swarms": 2}
         "warehouse":
             def["title"] = "WAREHOUSE"
             def["description"] = "Shelf banks form aisles that force a snaking route past crates, a machine, pillars and structural barriers."

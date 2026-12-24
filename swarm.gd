@@ -38,13 +38,14 @@ const Pathfinder := preload("res://pathfinder.gd")
 const SensorSuite := preload("res://sensor_suite.gd")
 const Metrics := preload("res://metrics.gd")
 const Dynamics := preload("res://dynamics.gd")
+const CoordinationSpace := preload("res://coordination_space.gd")
 
 # Faint line joining Motes that are close together, so the group reads as one.
-const LINK_COLOR := Color(0.35, 0.88, 1.0, 0.35)
+const DEFAULT_LINK_COLOR := Color(0.35, 0.88, 1.0, 0.35)
 const LINK_WIDTH := 6.0
 
 # Planned group route: violet, distinct from cyan, yellow and green.
-const ROUTE_COLOR := Color(0.65, 0.55, 0.98, 0.8)
+const DEFAULT_ROUTE_COLOR := Color(0.65, 0.55, 0.98, 0.8)
 
 # BRIDGE formation: amber links, and amber highlights for the hazard cells the
 # bridge currently stands on and for the line the Motes are forming.
@@ -284,6 +285,20 @@ const BRIDGE_MAX_MOTES_CHECK := 10
 # the scalable method for any size.
 @export var exact_search_max := 4
 
+# Multi-swarm configuration is inert for the normal single-swarm scene.
+var swarm_id := ""
+var identity_color := Color("#59E1FF")
+var route_color := DEFAULT_ROUTE_COLOR
+var link_color := DEFAULT_LINK_COLOR
+var configured_start_cell := Vector2i(-1, -1)
+var configured_goal_cell := Vector2i(-1, -1)
+var coordinator_controlled := false
+var _single_swarm_size := 5
+var coordination_reservations: Array[Vector2i] = []
+var coordination_blocked_last := false
+var conflict_wait_count := 0
+var _navigation_space
+
 var motes: Array[Node2D] = []
 
 # Logical grid cell of each Mote (same order as `motes`). This is the truth the
@@ -473,6 +488,7 @@ func _ready() -> void:
     pathfinder = Pathfinder.new(world)
     sensor_suite = SensorSuite.new(world, sensing_range, sensor_diagonals)
     metrics = Metrics.new()
+    _navigation_space = world
 
     # Small status text in the free strip below the grid, and the swarm count
     # at the right-hand end of the same strip.
@@ -520,6 +536,76 @@ func _ready() -> void:
 
     reset_formation()
 
+func configure_multi_swarm(id: String, start: Vector2i, goal: Vector2i, color: Color, p_route_color: Color, p_size: int = 5) -> void:
+    if swarm_id == "":
+        _single_swarm_size = swarm_size
+    swarm_id = id
+    configured_start_cell = start
+    configured_goal_cell = goal
+    identity_color = color
+    route_color = p_route_color
+    link_color = Color(color, 0.42)
+    swarm_size = p_size
+    coordinator_controlled = true
+    set_physics_process(false)
+    if is_node_ready():
+        reset_formation("SCENARIO_CHANGED")
+
+func clear_multi_swarm_configuration() -> void:
+    swarm_id = ""
+    configured_start_cell = Vector2i(-1, -1)
+    configured_goal_cell = Vector2i(-1, -1)
+    identity_color = Color("#59E1FF")
+    route_color = DEFAULT_ROUTE_COLOR
+    link_color = DEFAULT_LINK_COLOR
+    coordinator_controlled = false
+    swarm_size = _single_swarm_size
+    clear_coordination_reservations()
+    set_physics_process(true)
+    if is_node_ready():
+        reset_formation("SCENARIO_CHANGED")
+
+func _mission_start_cell() -> Vector2i:
+    return configured_start_cell if configured_start_cell != Vector2i(-1, -1) else world.start_cell
+
+func _mission_goal_cell() -> Vector2i:
+    return configured_goal_cell if configured_goal_cell != Vector2i(-1, -1) else world.goal_cell
+
+func set_coordination_reservations(cells: Array[Vector2i]) -> void:
+    coordination_reservations = cells.duplicate()
+    if coordination_reservations.is_empty():
+        _navigation_space = world
+        pathfinder = Pathfinder.new(world)
+    else:
+        _navigation_space = CoordinationSpace.new(world, coordination_reservations)
+        pathfinder = Pathfinder.new(_navigation_space)
+
+func clear_coordination_reservations() -> void:
+    set_coordination_reservations([])
+
+func set_multi_label_layout(left: float, width: float) -> void:
+    if status_label == null or count_label == null:
+        return
+    status_label.position = Vector2(left, world.rows * world.cell_size)
+    count_label.position = Vector2(left, world.rows * world.cell_size + 20)
+    count_label.size = Vector2(width, 20)
+    count_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+
+func state_name() -> String:
+    return SwarmState.keys()[state]
+
+func coordinator_tick(delta: float) -> void:
+    _physics_tick(delta, false)
+
+func request_navigation() -> void:
+    if _accepts_input():
+        navigate_requested = true
+
+func request_conflict_replan() -> void:
+    if state == SwarmState.NAVIGATING or state == SwarmState.RECONFIGURING:
+        invalid_cell = route[route_index] if route_index < route.size() else _mission_goal_cell()
+        _begin_replanning("swarm_conflict")
+
 # The grid can change size while the game runs (demo_large_map). The labels sit in
 # the free strip just below the grid, wherever its bottom edge is.
 func _place_labels() -> void:
@@ -562,19 +648,19 @@ func _plan_spawn() -> Array[Vector2i]:
     var wanted: Array[Vector2i] = []
     if spawn_offsets.is_empty():
         for k in swarm_size:
-            wanted.append(world.start_cell + SPAWN_PATTERN[k])
+            wanted.append(_mission_start_cell() + SPAWN_PATTERN[k])
     else:
         if spawn_offsets.size() != swarm_size:
             spawn_problem = "spawn_offsets has %d entries but swarm_size is %d" % [spawn_offsets.size(), swarm_size]
             return none
         for offset in spawn_offsets:
-            wanted.append(world.start_cell + offset)
+            wanted.append(_mission_start_cell() + offset)
 
     if _spawn_cells_ok(wanted):
         return wanted
 
     # The built-in pattern may hit a wall: take the closest free cells instead.
-    var near: Array[Vector2i] = world.cells_near(world.start_cell, SPAWN_SEARCH_RADIUS)
+    var near: Array[Vector2i] = _navigation_space.cells_near(_mission_start_cell(), SPAWN_SEARCH_RADIUS)
     if spawn_offsets.is_empty() and near.size() >= swarm_size:
         var closest: Array[Vector2i] = []
         for k in swarm_size:
@@ -583,16 +669,16 @@ func _plan_spawn() -> Array[Vector2i]:
             return closest
 
     spawn_problem = "%d Motes do not fit around the start cell %s (only %d free cells within %d steps)" % [
-        swarm_size, world.start_cell, near.size(), SPAWN_SEARCH_RADIUS]
+        swarm_size, _mission_start_cell(), near.size(), SPAWN_SEARCH_RADIUS]
     return none
 
 # Every cell free ground, all different, inside the start's cohesion region, and
 # the Motes connected as one group.
 func _spawn_cells_ok(cells: Array[Vector2i]) -> bool:
-    var region: Array[Vector2i] = world.cells_near(world.start_cell, cohesion_radius)
+    var region: Array[Vector2i] = _navigation_space.cells_near(_mission_start_cell(), cohesion_radius)
     var seen := {}
     for cell in cells:
-        if not world.is_free(cell) or not region.has(cell) or seen.has(cell):
+        if not _navigation_space.is_free(cell) or not region.has(cell) or seen.has(cell):
             return false
         seen[cell] = true
     return _is_linked(cells)
@@ -610,7 +696,8 @@ func _ensure_motes(count: int) -> void:
         var mote: Node2D = MOTE_SCENE.instantiate()
         mote.setup(world)
         mote.speed *= glide_speed_scale
-        mote.accent_color = ACCENT_COLORS[i % ACCENT_COLORS.size()]
+        mote.idle_color = identity_color
+        mote.accent_color = ACCENT_COLORS[i % ACCENT_COLORS.size()] if swarm_id == "" else identity_color.lightened(0.35)
         mote.mote_id = i
         add_child(mote)
         motes.append(mote)
@@ -629,15 +716,19 @@ func _remove_all_motes() -> void:
 # ---------- Per-frame control ----------
 
 func _physics_process(delta: float) -> void:
-    if Input.is_action_just_pressed("reset"):
+    _physics_tick(delta, true)
+
+func _physics_tick(delta: float, read_input: bool) -> void:
+    if read_input and Input.is_action_just_pressed("reset"):
         reset_formation()
         return
 
     # V shows or hides the sensor view (display only, never changes behavior).
-    var view_key_down := Input.is_physical_key_pressed(KEY_V)
-    if view_key_down and not _view_key_was_down:
-        toggle_sensor_view()
-    _view_key_was_down = view_key_down
+    if read_input:
+        var view_key_down := Input.is_physical_key_pressed(KEY_V)
+        if view_key_down and not _view_key_was_down:
+            toggle_sensor_view()
+        _view_key_was_down = view_key_down
 
     # With no Motes there is nothing to simulate; only R (above) does anything.
     if state == SwarmState.SPAWN_FAILED:
@@ -645,7 +736,7 @@ func _physics_process(delta: float) -> void:
 
     # Space only counts in states that accept input (not while planning,
     # reconfiguring or navigating).
-    if Input.is_action_just_pressed("navigate") and _accepts_input():
+    if read_input and Input.is_action_just_pressed("navigate") and _accepts_input():
         navigate_requested = true
 
     _update_mission_and_dynamics(delta)
@@ -691,7 +782,7 @@ func _accepts_input() -> bool:
 # Works even if a move is in progress.
 func reset_formation(reset_reason := "RESET") -> void:
     moving = false
-    anchor_cell = world.start_cell
+    anchor_cell = _mission_start_cell()
     pending_anchor = anchor_cell
     heading = Vector2i.RIGHT
     settled = true
@@ -827,12 +918,20 @@ func _choose_next_move() -> bool:
         else:
             arrangement = _best_arrangement(desired, step_heading, MOVE_COST, true)
         if not arrangement.is_empty():
+            coordination_blocked_last = false
             regroup_steps = 0
             if state == SwarmState.NAVIGATING:
                 route_index += 1
             else:
                 _enter_manual()
             return _begin_step(desired, step_heading, arrangement)
+
+        if coordination_blocked_last:
+            conflict_wait_count += 1
+            status_note = "WAITING FOR SWARM" if swarm_id == "" else "SWARM %s WAITING" % swarm_id
+            if metrics != null:
+                metrics.record_conflict_wait()
+            return false
 
         if metrics != null and state == SwarmState.NAVIGATING:
             metrics.record_blocked_attempt("AUTONOMOUS")
@@ -855,7 +954,7 @@ func _choose_next_move() -> bool:
         # the next center is blocked), catch up toward that next center. The hard
         # rules still belong to the current center, so this is as safe as before.
         var catch_up_center := anchor_cell
-        if wants_advance and world.is_free(desired):
+        if wants_advance and _navigation_space.is_free(desired):
             catch_up_center = desired
         var arrangement := _best_arrangement(anchor_cell, heading, 0, false, catch_up_center)
         if not arrangement.is_empty() and arrangement != mote_cells:
@@ -995,6 +1094,8 @@ func _count_text() -> String:
     elif formation_mode == FormationMode.BRIDGE:
         mode_name = "BRIDGE"
     var text := "%d MOTES  %s" % [motes.size(), mode_name]
+    if swarm_id != "":
+        text = "SWARM %s   %s" % [swarm_id, text]
     if not failed_motes.is_empty():
         text = "%d OF %d MOTES  %s" % [motes.size(), motes.size() + failed_motes.size(), mode_name]
     if replan_count > 0:
@@ -1066,7 +1167,7 @@ func _run_planner() -> void:
 
     # Strategy 1: FLEXIBLE
     var flexible_route: Array[Vector2i] = pathfinder.find_group_path(
-        anchor_cell, world.goal_cell, count, cohesion_radius, FLEXIBLE_MIN_OPEN)
+        anchor_cell, _mission_goal_cell(), count, cohesion_radius, FLEXIBLE_MIN_OPEN)
     flexible_explored = pathfinder.explored_count
     if metrics != null:
         metrics.record_planning("FLEXIBLE", flexible_explored, pathfinder.path_found, flexible_route.size())
@@ -1081,7 +1182,7 @@ func _run_planner() -> void:
     print("Swarm planner: no FLEXIBLE route (%d cells explored). Trying COMPACT." % flexible_explored)
 
     # Strategy 2: COMPACT. Can the Motes even gather around the current center?
-    if not world.cluster_fits(anchor_cell, count, _compact_plan_radius()):
+    if not _navigation_space.cluster_fits(anchor_cell, count, _compact_plan_radius()):
         var no_fit := "no flexible route, and a compact group does not fit around %s" % anchor_cell
         if world.has_hazards():
             _try_bridge(no_fit)
@@ -1090,7 +1191,7 @@ func _run_planner() -> void:
         return
 
     var compact_route: Array[Vector2i] = pathfinder.find_group_path(
-        anchor_cell, world.goal_cell, count, _compact_plan_radius())
+        anchor_cell, _mission_goal_cell(), count, _compact_plan_radius())
     compact_explored = pathfinder.explored_count
     if metrics != null:
         metrics.record_planning("COMPACT", compact_explored, pathfinder.path_found, compact_route.size())
@@ -1140,7 +1241,7 @@ func _begin_route(chosen: Array[Vector2i]) -> void:
         _set_state(SwarmState.SUCCESS)
         if metrics != null:
             metrics.finish("SUCCESS", mission_time, motes.size())
-        print("Swarm: GOAL REACHED, the center is already on the goal %s." % world.goal_cell)
+        print("Swarm: GOAL REACHED, the center is already on the goal %s." % _mission_goal_cell())
     else:
         # Face the first step so the Motes trail behind the direction of travel.
         heading = route[0] - anchor_cell
@@ -1340,7 +1441,7 @@ func _failure_is_safe(mote: Node2D) -> bool:
     if rest.is_empty():
         return false
     var front := _line_front_of(rest, bridge_direction)
-    return not front.is_empty() and world.bridge_line_valid(front[0], bridge_direction, rest.size())
+    return not front.is_empty() and _navigation_space.bridge_line_valid(front[0], bridge_direction, rest.size())
 
 func _set_failure_waiting(value: bool) -> void:
     if value == failure_waiting:
@@ -1514,7 +1615,7 @@ func _recovery_step() -> bool:
     # line, or ends in NO_PATH (line kept) if there are too few Motes for the gap that is left.
     if _any_mote_over_hazard():
         var front := _existing_line_front(bridge_direction)
-        if front.is_empty() or not world.bridge_line_valid(front[0], bridge_direction, count):
+        if front.is_empty() or not _navigation_space.bridge_line_valid(front[0], bridge_direction, count):
             _recovery_fail(SwarmState.STALLED, "the bridge line is no longer valid after the failure, so the Motes stay where they are")
             return false
         anchor_cell = front[0]
@@ -1533,7 +1634,7 @@ func _recovery_step() -> bool:
     #    Motes are now too far to WALK to the center, the group needs a new center.
     if not _recovery_centered:
         _recovery_centered = true
-        if not world.is_free(anchor_cell) or not _recovery_in_region():
+        if not _navigation_space.is_free(anchor_cell) or not _recovery_in_region():
             var center := _choose_recovery_center()
             if center == NO_RECOVERY_CENTER:
                 _recovery_fail(SwarmState.STALLED, "the %d Motes that are left cannot regroup around a new center near %s" % [count, anchor_cell])
@@ -1558,7 +1659,7 @@ const NO_RECOVERY_CENTER := Vector2i(-100000, -100000)
 # True if every active Mote is inside the cohesion region of the center (reachable by walking
 # within cohesion_radius steps, around the failed Mote).
 func _recovery_in_region() -> bool:
-    var near: Array[Vector2i] = world.cells_near(anchor_cell, cohesion_radius)
+    var near: Array[Vector2i] = _navigation_space.cells_near(anchor_cell, cohesion_radius)
     if near.is_empty():
         return false
     for cell in mote_cells:
@@ -1584,9 +1685,9 @@ func _choose_recovery_center() -> Vector2i:
             if abs(dx) + abs(dy) > radius:
                 continue
             var candidate := anchor_cell + Vector2i(dx, dy)
-            if not world.is_free(candidate) or not world.cluster_fits(candidate, count, cohesion_radius):
+            if not _navigation_space.is_free(candidate) or not _navigation_space.cluster_fits(candidate, count, cohesion_radius):
                 continue
-            var walk: Dictionary = world.walking_distances(candidate, cohesion_radius + count)
+            var walk: Dictionary = _navigation_space.walking_distances(candidate, cohesion_radius + count)
             var reachable := true
             var farthest := 0
             var total := 0
@@ -1856,11 +1957,11 @@ func _first_invalid_center() -> Vector2i:
         var fits := false
         match formation_mode:
             FormationMode.BRIDGE:
-                fits = world.bridge_line_valid(center, bridge_direction, count)
+                fits = _navigation_space.bridge_line_valid(center, bridge_direction, count)
             FormationMode.COMPACT:
-                fits = world.cluster_fits(center, count, _compact_plan_radius())
+                fits = _navigation_space.cluster_fits(center, count, _compact_plan_radius())
             _:
-                fits = world.cluster_fits(center, count, cohesion_radius) and world.free_cells_around(center) >= FLEXIBLE_MIN_OPEN
+                fits = _navigation_space.cluster_fits(center, count, cohesion_radius) and _navigation_space.free_cells_around(center) >= FLEXIBLE_MIN_OPEN
         if not fits:
             return center
     return Vector2i(-1, -1)
@@ -1879,6 +1980,8 @@ func _begin_replanning(cause: String = "signal") -> void:
     _replan_from_strategy = strategy_name
     if metrics != null:
         metrics.record_replan(cause, strategy_name, "", mission_time)
+        if cause == "swarm_conflict":
+            metrics.record_conflict_replan()
     invalid_route = route.slice(route_index)
     for mote in motes:
         mote.finish_move()
@@ -1987,7 +2090,7 @@ func _reconfigure_step() -> bool:
 # True if the Motes make a valid FLEXIBLE group around the center: every Mote on
 # free ground inside the cohesion radius, and connected.
 func _is_flexible_formed() -> bool:
-    var near: Array[Vector2i] = world.cells_near(anchor_cell, cohesion_radius)
+    var near: Array[Vector2i] = _navigation_space.cells_near(anchor_cell, cohesion_radius)
     for cell in mote_cells:
         if not near.has(cell):
             return false
@@ -1996,7 +2099,7 @@ func _is_flexible_formed() -> bool:
 # True if every Mote is within the compact radius of the center (and so the
 # group is one tight cluster).
 func _is_compact(cells: Array[Vector2i], center: Vector2i) -> bool:
-    var near: Array[Vector2i] = world.cells_near(center, _compact_radius_at(center))
+    var near: Array[Vector2i] = _navigation_space.cells_near(center, _compact_radius_at(center))
     for cell in cells:
         if not near.has(cell):
             return false
@@ -2015,7 +2118,7 @@ func _compact_plan_radius() -> int:
 func _compact_radius_at(center: Vector2i) -> int:
     var limit := _compact_plan_radius()
     for r in range(COMPACT_RADIUS, limit + 1):
-        if world.cells_near(center, r).size() >= motes.size():
+        if _navigation_space.cells_near(center, r).size() >= motes.size():
             return r
     return limit
 
@@ -2039,7 +2142,7 @@ func _try_bridge(earlier_reasons: String) -> void:
 
     # The start line needing the least movement that has a route wins.
     for front in fronts:
-        var bridge_route: Array[Vector2i] = pathfinder.find_bridge_path(front, world.goal_cell, direction, count)
+        var bridge_route: Array[Vector2i] = pathfinder.find_bridge_path(front, _mission_goal_cell(), direction, count)
         bridge_explored = pathfinder.explored_count
         total_explored += bridge_explored
         if pathfinder.path_found:
@@ -2069,7 +2172,7 @@ func _try_bridge(earlier_reasons: String) -> void:
 
 # The line points along the dominant axis from the center toward the goal.
 func _bridge_direction() -> Vector2i:
-    var delta: Vector2i = world.goal_cell - anchor_cell
+    var delta: Vector2i = _mission_goal_cell() - anchor_cell
     if abs(delta.x) >= abs(delta.y):
         return Vector2i.RIGHT if delta.x >= 0 else Vector2i.LEFT
     return Vector2i.DOWN if delta.y >= 0 else Vector2i.UP
@@ -2080,7 +2183,7 @@ func _bridge_direction() -> Vector2i:
 # stand in, for example after stopping on a bridge.
 func _bridge_start_fronts(direction: Vector2i, count: int) -> Array[Vector2i]:
     var scored: Array = []
-    var candidates: Array[Vector2i] = world.cells_near(anchor_cell, BRIDGE_START_SEARCH_RADIUS)
+    var candidates: Array[Vector2i] = _navigation_space.cells_near(anchor_cell, BRIDGE_START_SEARCH_RADIUS)
 
     var existing := _existing_line_front(direction)
     if not existing.is_empty() and not candidates.has(existing[0]):
@@ -2088,12 +2191,12 @@ func _bridge_start_fronts(direction: Vector2i, count: int) -> Array[Vector2i]:
 
     for order in candidates.size():
         var front := candidates[order]
-        if not world.bridge_line_valid(front, direction, count):
+        if not _navigation_space.bridge_line_valid(front, direction, count):
             continue
-        var cells: Array[Vector2i] = world.bridge_line_cells(front, direction, count)
+        var cells: Array[Vector2i] = _navigation_space.bridge_line_cells(front, direction, count)
         var all_ground := true
         for cell in cells:
-            if not world.is_free(cell):
+            if not _navigation_space.is_free(cell):
                 all_ground = false
         var already_formed := _same_cells(cells, mote_cells)
         if not all_ground and not already_formed:
@@ -2142,15 +2245,15 @@ func _same_cells(a: Array, b: Array) -> bool:
 # would have a bridge route, or -1 if even that is not enough.
 func _min_motes_for_bridge(direction: Vector2i) -> int:
     for n in range(motes.size() + 1, BRIDGE_MAX_MOTES_CHECK + 1):
-        for front in world.cells_near(anchor_cell, BRIDGE_START_SEARCH_RADIUS):
+        for front in _navigation_space.cells_near(anchor_cell, BRIDGE_START_SEARCH_RADIUS):
             var all_ground := true
-            var line: Array[Vector2i] = world.bridge_line_cells(front, direction, n)
+            var line: Array[Vector2i] = _navigation_space.bridge_line_cells(front, direction, n)
             for cell in line:
-                if not world.is_free(cell):
+                if not _navigation_space.is_free(cell):
                     all_ground = false
             if not all_ground:
                 continue
-            pathfinder.find_bridge_path(front, world.goal_cell, direction, n)
+            pathfinder.find_bridge_path(front, _mission_goal_cell(), direction, n)
             if pathfinder.path_found:
                 return n
     return -1
@@ -2162,7 +2265,7 @@ func _start_bridging(front: Vector2i, direction: Vector2i, bridge_route: Array[V
     strategy_name = "BRIDGE"
     bridge_direction = direction
     bridge_front = front
-    var line_cells: Array[Vector2i] = world.bridge_line_cells(front, direction, motes.size())
+    var line_cells: Array[Vector2i] = _navigation_space.bridge_line_cells(front, direction, motes.size())
     bridge_targets = line_cells
     bridge_assignment = _assign_to_line(mote_cells, line_cells, direction)
     if metrics != null:
@@ -2226,16 +2329,16 @@ func _assign_to_line(cells: Array[Vector2i], targets: Array[Vector2i], direction
 # GOAL REACHED is shown only after the final formation has settled.
 func _finish_bridge() -> bool:
     for cell in mote_cells:
-        if not world.is_free(cell):
+        if not _navigation_space.is_free(cell):
             _fail(SwarmState.STALLED, "the bridge line is still over the hazard, so it cannot leave the line")
             return false
 
-    var goal: Vector2i = world.goal_cell
+    var goal: Vector2i = _mission_goal_cell()
     var count := motes.size()
     var final_mode: FormationMode
-    if world.cluster_fits(goal, count, cohesion_radius) and world.free_cells_around(goal) >= FLEXIBLE_MIN_OPEN:
+    if _navigation_space.cluster_fits(goal, count, cohesion_radius) and _navigation_space.free_cells_around(goal) >= FLEXIBLE_MIN_OPEN:
         final_mode = FormationMode.FLEXIBLE
-    elif world.cluster_fits(goal, count, _compact_plan_radius()):
+    elif _navigation_space.cluster_fits(goal, count, _compact_plan_radius()):
         final_mode = FormationMode.COMPACT
     else:
         _fail(SwarmState.STALLED, "no flexible or compact formation of %d Motes fits around the goal %s, so the bridge line is kept" % [count, goal])
@@ -2259,9 +2362,9 @@ func _finish_bridge() -> bool:
 # True if every cell of the straight line (front cell, direction, count) is solid
 # ground, none of it over the hazard.
 func _line_all_ground(front: Vector2i, direction: Vector2i, count: int) -> bool:
-    var cells: Array[Vector2i] = world.bridge_line_cells(front, direction, count)
+    var cells: Array[Vector2i] = _navigation_space.bridge_line_cells(front, direction, count)
     for cell in cells:
-        if not world.is_free(cell):
+        if not _navigation_space.is_free(cell):
             return false
     return true
 
@@ -2275,10 +2378,10 @@ func _is_bridge_formed() -> bool:
 func _bridge_shift(step: Vector2i) -> Array[Vector2i]:
     var result: Array[Vector2i] = []
     var count := motes.size()
-    var current_line: Array[Vector2i] = world.bridge_line_cells(anchor_cell, bridge_direction, count)
+    var current_line: Array[Vector2i] = _navigation_space.bridge_line_cells(anchor_cell, bridge_direction, count)
     if not _same_cells(current_line, mote_cells):
         return result
-    if not world.bridge_line_valid(anchor_cell + step, bridge_direction, count):
+    if not _navigation_space.bridge_line_valid(anchor_cell + step, bridge_direction, count):
         return result
     for cell in mote_cells:
         result.append(cell + step)
@@ -2393,6 +2496,7 @@ func _start_delays(new_cells: Array[Vector2i], new_heading: Vector2i) -> Array[f
 # (see _hard_radius) and the comfortable gap between Motes (see _ideal_gap).
 func _best_arrangement(center: Vector2i, step_heading: Vector2i, move_cost: int = MOVE_COST, must_move: bool = false, score_center: Vector2i = NO_SCORE_CENTER) -> Array[Vector2i]:
     var result: Array[Vector2i] = []
+    coordination_blocked_last = false
     var context := _scoring_context(center, step_heading, move_cost, must_move, score_center)
     if context.is_empty():
         return result
@@ -2446,18 +2550,19 @@ func _scoring_context(center: Vector2i, step_heading: Vector2i, move_cost: int, 
     if score_center == NO_SCORE_CENTER:
         score_center = center
     var radius := _hard_radius()
-    if not world.cluster_fits(center, motes.size(), radius):
+    if not _navigation_space.cluster_fits(center, motes.size(), radius):
+        coordination_blocked_last = world.cluster_fits(center, motes.size(), radius)
         return {}
 
     # The cells the swarm may use, each with its number of wall contacts.
     var region := {}
-    for cell in world.cells_near(center, radius):
+    for cell in _navigation_space.cells_near(center, radius):
         region[cell] = _wall_contacts(cell)
 
     # COMPACT mode: the cells that count as "compact" at this center.
     var compact_zone := {}
     if formation_mode == FormationMode.COMPACT:
-        for cell in world.cells_near(score_center, _compact_radius_at(score_center)):
+        for cell in _navigation_space.cells_near(score_center, _compact_radius_at(score_center)):
             compact_zone[cell] = true
 
     # Catch-up cells (see _best_arrangement): free cells just beyond the region.
@@ -2465,7 +2570,7 @@ func _scoring_context(center: Vector2i, step_heading: Vector2i, move_cost: int, 
     var catch_up := {}
     var walk := {}
     if finishing_bridge:
-        for cell in world.cells_near(center, radius + motes.size()):
+        for cell in _navigation_space.cells_near(center, radius + motes.size()):
             if not region.has(cell):
                 catch_up[cell] = _wall_contacts(cell)
     elif state == SwarmState.RECOVERING:
@@ -2473,7 +2578,7 @@ func _scoring_context(center: Vector2i, step_heading: Vector2i, move_cost: int, 
         # far side have to WALK AROUND it. So while recovering, distance to the center is the
         # walking distance (around obstacles), and a Mote outside the region may step to any free
         # cell that is closer to the center by walking.
-        walk = world.walking_distances(center, radius + motes.size())
+        walk = _navigation_space.walking_distances(center, radius + motes.size())
         for cell in walk:
             if not region.has(cell):
                 catch_up[cell] = _wall_contacts(cell)
@@ -2841,7 +2946,7 @@ func _is_linked(cells: Array[Vector2i]) -> bool:
 func _wall_contacts(cell: Vector2i) -> int:
     var contacts := 0
     for step in world.NEIGHBOR_STEPS:
-        if not world.is_free(cell + step):
+        if not _navigation_space.is_free(cell + step):
             contacts += 1
     return contacts
 
@@ -2873,10 +2978,10 @@ func _draw() -> void:
     _draw_bridge_support()
 
     # Links are amber in BRIDGE mode so the line reads as one structure.
-    var link_color := BRIDGE_COLOR if formation_mode == FormationMode.BRIDGE else LINK_COLOR
+    var drawn_link_color := BRIDGE_COLOR if formation_mode == FormationMode.BRIDGE else link_color
     var link_width := (LINK_WIDTH + 2.0 if formation_mode == FormationMode.BRIDGE else LINK_WIDTH) * _cell_scale()
     for edge in _link_edges():
-        draw_line(motes[edge[0]].position, motes[edge[1]].position, link_color, link_width, true)
+        draw_line(motes[edge[0]].position, motes[edge[1]].position, drawn_link_color, link_width, true)
 
     _draw_route()
 
@@ -3039,6 +3144,6 @@ func _draw_route() -> void:
 
     # Never thinner than 2.5 px, so the route stays readable on a bigger map.
     var route_width := maxf(2.5, 4.0 * _cell_scale())
-    draw_polyline(points, ROUTE_COLOR, route_width, true)
+    draw_polyline(points, route_color, route_width, true)
     for point in points:
-        draw_circle(point, route_width, ROUTE_COLOR)
+        draw_circle(point, route_width, route_color)

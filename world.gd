@@ -40,7 +40,7 @@ const Shape := ObstacleScript.Shape
 # restarts the swarm. Setting it to one of the four older demo ids also ticks the
 # matching checkbox below, and ticking a checkbox sets the scenario, so there is
 # always exactly ONE scenario and the checkboxes never disagree with it.
-@export_enum("baseline", "warehouse", "debris", "corridor", "bridge", "dynamic", "surprise", "failure", "shapes", "large") var scenario := "baseline":
+@export_enum("baseline", "warehouse", "debris", "corridor", "bridge", "dynamic", "surprise", "failure", "shapes", "large", "multi_swarm") var scenario := "baseline":
     set = _set_scenario
 
 # The older demo checkboxes, kept as shortcuts for the scenario of the same name

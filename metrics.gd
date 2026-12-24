@@ -8,6 +8,7 @@ signal changed
 var current: Dictionary = {}
 var completed_runs: Array[Dictionary] = []
 var pathfinder_comparisons: Array[Dictionary] = []
+var overall_current: Dictionary = {}
 var next_run_id := 1
 
 func _blank_record() -> Dictionary:
@@ -29,6 +30,8 @@ func _blank_record() -> Dictionary:
 		"replan_log": [],
 		"blocked_attempts": 0,
 		"blocked_by_kind": {"MANUAL": 0, "AUTONOMOUS": 0},
+		"conflict_waits": 0,
+		"conflict_replans": 0,
 		"failure_count": 0,
 		"failure_log": [],
 		"recovery_count": 0,
@@ -122,6 +125,18 @@ func record_blocked_attempt(kind: String) -> void:
 	by_kind[kind] = int(by_kind.get(kind, 0)) + 1
 	changed.emit()
 
+func record_conflict_wait() -> void:
+	if current.is_empty():
+		return
+	current["conflict_waits"] = int(current["conflict_waits"]) + 1
+	changed.emit()
+
+func record_conflict_replan() -> void:
+	if current.is_empty():
+		return
+	current["conflict_replans"] = int(current["conflict_replans"]) + 1
+	changed.emit()
+
 func record_replan(cause: String, from_strategy: String, to_strategy: String, time: float) -> void:
 	if current.is_empty():
 		return
@@ -206,3 +221,31 @@ func record_pathfinder_comparison(comparison: Dictionary) -> void:
 	# Comparison results are deliberately kept outside current mission records, so
 	# experiments cannot overwrite normal mission metrics or dashboard values.
 	pathfinder_comparisons.append(comparison.duplicate(true))
+
+func start_overall_mission(scenario: String, swarm_count: int) -> void:
+	overall_current = {
+		"scenario": scenario,
+		"swarm_count": swarm_count,
+		"successful_swarms": 0,
+		"failed_swarms": 0,
+		"conflict_waits": 0,
+		"swarm_conflict_replans": 0,
+		"result": "RUNNING"
+	}
+
+func record_overall_conflict_wait() -> void:
+	if overall_current.is_empty():
+		return
+	overall_current["conflict_waits"] += 1
+
+func record_overall_conflict_replan() -> void:
+	if overall_current.is_empty():
+		return
+	overall_current["swarm_conflict_replans"] += 1
+
+func finish_overall_mission(results: Array[String]) -> void:
+	if overall_current.is_empty():
+		return
+	overall_current["successful_swarms"] = results.count("SUCCESS")
+	overall_current["failed_swarms"] = results.size() - overall_current["successful_swarms"]
+	overall_current["result"] = "SUCCESS" if overall_current["failed_swarms"] == 0 else "STALLED"

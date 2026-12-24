@@ -20,6 +20,8 @@ Preserve these qualities:
 - `mote.gd` only draws and glides an individual Mote. It does not read input or choose routes.
 - `world.gd` is the source of truth for grid layout, obstacles, hazards, scenarios, and dynamic obstacles.
 - `scenarios.gd` is deterministic scenario data.
+- `multi_swarm_coordinator.gd` coordinates the opt-in two-swarm scenario using temporary reservations; permanent world occupancy remains owned by `world.gd`.
+- `coordination_space.gd` provides a temporary coordinator-aware view without changing permanent obstacle or hazard predicates.
 - `pathfinder.gd` contains the existing deterministic BFS reference planner.
 - `sensor_suite.gd` provides deterministic grid-based local perception and never moves the swarm.
 - `metrics.gd` stores measured experiment records; `metrics_dashboard.gd` displays them without making movement decisions.
@@ -80,4 +82,6 @@ Phase 14 is implemented: measured experiment metrics, completed-run records, fai
 
 Phase 15 is complete. `astar_pathfinder.gd` mirrors the BFS API, and `pathfinder_comparison.gd` runs both algorithms on identical inputs and validates both paths. A* uses deterministic tie-breaking and is only used for comparison; BFS remains unchanged and authoritative for normal navigation. Comparison records stay outside normal mission records, and planning time is environment-sensitive.
 
-Phase 16 is next. Future work should be proposed and approved before editing, with the same deterministic, student-sized, behavior-preserving workflow.
+Phase 16 is complete: the opt-in `multi_swarm` scenario coordinates exactly two independently measured swarms with distinct goals, deterministic reservation-based conflict handling, isolated failure recovery, and a compact dashboard summary. BFS remains authoritative for normal navigation, A* remains comparison-only, and `project.godot` stays excluded from commits when it contains only the pre-existing blank-line change.
+
+Phase 17 is next. Future work should be proposed and approved before editing, with the same deterministic, student-sized, behavior-preserving workflow.
