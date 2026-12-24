@@ -119,11 +119,13 @@ func _refresh() -> void:
 
 	var title: String = record.get("scenario_title", "")
 	var scenario: String = record.get("scenario", "")
+	var configuration: Dictionary = record.get("mission_configuration", {})
 	var strategies: Array = record.get("strategies", [])
 	var strategy_text := "—" if strategies.is_empty() else " → ".join(strategies)
 	var explored_by: Dictionary = record.get("explored_by_strategy", {})
 	var causes: Dictionary = record.get("replan_causes", {})
-	summary_label.text = "SCENARIO   %s%s\nSWARM      %d initial  •  %d active  •  %d final\nSTRATEGY   %s\nTIME       %.2f s (simulation clock)\nPATH       %d committed navigation steps\nEXPLORED   %d cells  [F %d  C %d  B %d]\nREPLANS    %d  (%s)\nBLOCKED    %d logical movement attempts\nFAILURES   %d Mote(s)  •  RECOVERIES %d\nSENSORS    %d replans  •  range %d\nFORMATION  %s" % [
+	summary_label.text = "MISSION     %s\nSCENARIO   %s%s\nSWARM      %d initial  •  %d active  •  %d final\nSTRATEGY   %s\nTIME       %.2f s (simulation clock)\nPATH       %d committed navigation steps\nEXPLORED   %d cells  [F %d  C %d  B %d]\nREPLANS    %d  (%s)\nBLOCKED    %d logical movement attempts\nFAILURES   %d Mote(s)  •  RECOVERIES %d\nSENSORS    %d replans  •  range %d\nFORMATION  %s" % [
+		configuration.get("mission_label", "(unnamed)"),
 		title if title != "" else scenario,
 		("  (" + scenario + ")") if title != "" and scenario != "" else "",
 		record.get("initial_motes", 0), record.get("active_motes", 0), record.get("final_active_motes", 0),

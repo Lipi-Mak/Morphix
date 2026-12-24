@@ -2,6 +2,7 @@ extends Node2D
 
 const SwarmScript := preload("res://swarm.gd")
 const Metrics := preload("res://metrics.gd")
+const Config := preload("res://mission_config.gd")
 
 const SWARM_COUNT := 2
 const DEADLOCK_WAIT_FRAMES := 45
@@ -30,6 +31,9 @@ func _physics_process(delta: float) -> void:
 		_reset_all()
 		return
 	if Input.is_action_just_pressed("navigate"):
+		var mission_control := get_parent().get_node_or_null("MissionControl")
+		if mission_control != null and mission_control.navigation_suppressed():
+			return
 		for swarm in swarms:
 			swarm.request_navigation()
 	var view_down := Input.is_physical_key_pressed(KEY_V)
@@ -118,11 +122,17 @@ func _disable_multi_swarm() -> void:
 	_wait_frames = 0
 	queue_redraw()
 
+func apply_mission_configuration(configuration) -> void:
+	var values: Dictionary = configuration.as_dictionary() if configuration is Config else configuration
+	for swarm in swarms:
+		swarm.apply_mission_configuration(values)
+
 func _on_layout_changed() -> void:
 	_sync_mode()
 
 func _reset_all() -> void:
 	for swarm in swarms:
+		swarm.clear_mission_configuration()
 		swarm.reset_formation()
 	overall_metrics.start_overall_mission(world.scenario, swarms.size())
 	_wait_frames = 0

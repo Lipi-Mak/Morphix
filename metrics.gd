@@ -44,6 +44,7 @@ func _blank_record() -> Dictionary:
 		"final_active_motes": 0,
 		"sensor_replans": 0,
 		"sensor_range": 0,
+		"mission_configuration": {},
 		"first_sensor_detection": "",
 		"events": []
 	}
@@ -52,7 +53,7 @@ func reset_current() -> void:
 	current = _blank_record()
 	changed.emit()
 
-func start_mission(scenario: String, title: String, mote_count: int, sensor_range: int) -> void:
+func start_mission(scenario: String, title: String, mote_count: int, sensor_range: int, configuration: Dictionary = {}) -> void:
 	current = _blank_record()
 	current["run_id"] = next_run_id
 	next_run_id += 1
@@ -62,6 +63,7 @@ func start_mission(scenario: String, title: String, mote_count: int, sensor_rang
 	current["active_motes"] = mote_count
 	current["final_active_motes"] = mote_count
 	current["sensor_range"] = sensor_range
+	current["mission_configuration"] = configuration.duplicate(true)
 	record_event("Mission started")
 	changed.emit()
 

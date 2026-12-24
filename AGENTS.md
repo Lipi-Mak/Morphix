@@ -84,4 +84,6 @@ Phase 15 is complete. `astar_pathfinder.gd` mirrors the BFS API, and `pathfinder
 
 Phase 16 is complete: the opt-in `multi_swarm` scenario coordinates exactly two independently measured swarms with distinct goals, deterministic reservation-based conflict handling, isolated failure recovery, and a compact dashboard summary. BFS remains authoritative for normal navigation, A* remains comparison-only, and `project.godot` stays excluded from commits when it contains only the pre-existing blank-line change.
 
-Phase 17 is next. Future work should be proposed and approved before editing, with the same deterministic, student-sized, behavior-preserving workflow.
+Phase 17 is complete: the structured `C` mission-control panel validates scenario, swarm mode, size, formation preference, sensing, and mission label before launch. Configuration is stored separately from measured performance metrics; `AUTO` preserves existing behavior, BFS remains authoritative, A* remains comparison-only, and multi-swarm retains its fixed two-swarm safety rules.
+
+Phase 18 is next: visual polish and presentation improvements. Future work should be proposed and approved before editing, with the same deterministic, student-sized, behavior-preserving workflow.

@@ -294,6 +294,8 @@ var configured_start_cell := Vector2i(-1, -1)
 var configured_goal_cell := Vector2i(-1, -1)
 var coordinator_controlled := false
 var _single_swarm_size := 5
+var formation_preference := "AUTO"
+var mission_configuration: Dictionary = {}
 var coordination_reservations: Array[Vector2i] = []
 var coordination_blocked_last := false
 var conflict_wait_count := 0
@@ -597,6 +599,22 @@ func state_name() -> String:
 func coordinator_tick(delta: float) -> void:
     _physics_tick(delta, false)
 
+func apply_mission_configuration(configuration: Dictionary) -> void:
+    formation_preference = str(configuration.get("formation_preference", "AUTO"))
+    mission_configuration = configuration.duplicate(true)
+    sensors_enabled = bool(configuration.get("sensors_enabled", sensors_enabled))
+    sensing_range = int(configuration.get("sensor_range", sensing_range))
+    sensor_view = bool(configuration.get("sensor_visualization", sensor_view))
+    if configuration.has("swarm_size") and not coordinator_controlled:
+        swarm_size = int(configuration["swarm_size"])
+
+func clear_mission_configuration() -> void:
+    formation_preference = "AUTO"
+    mission_configuration = {}
+
+func block_navigation_input() -> void:
+    navigate_requested = false
+
 func request_navigation() -> void:
     if _accepts_input():
         navigate_requested = true
@@ -736,7 +754,9 @@ func _physics_tick(delta: float, read_input: bool) -> void:
 
     # Space only counts in states that accept input (not while planning,
     # reconfiguring or navigating).
-    if read_input and Input.is_action_just_pressed("navigate") and _accepts_input():
+    var mission_control := get_parent().get_node_or_null("MissionControl")
+    var navigation_blocked: bool = mission_control != null and mission_control.navigation_suppressed()
+    if read_input and Input.is_action_just_pressed("navigate") and _accepts_input() and not navigation_blocked:
         navigate_requested = true
 
     _update_mission_and_dynamics(delta)
@@ -1135,7 +1155,7 @@ func _start_planning() -> void:
     _reset_mission()
     mission_active = true
     if metrics != null:
-        metrics.start_mission(world.scenario, world.scenario_definition.get("title", ""), motes.size(), sensing_range)
+        metrics.start_mission(world.scenario, world.scenario_definition.get("title", ""), motes.size(), sensing_range, mission_configuration)
     planning_time_left = PLANNING_PAUSE
     _set_state(SwarmState.PLANNING)
     queue_redraw()
@@ -1165,6 +1185,14 @@ func _run_planner() -> void:
         _try_bridge("a Mote is standing over the hazard")
         return
 
+    if formation_preference == "BRIDGE":
+        _try_bridge("BRIDGE formation was requested")
+        return
+
+    if formation_preference == "COMPACT":
+        _run_compact_preference(count)
+        return
+
     # Strategy 1: FLEXIBLE
     var flexible_route: Array[Vector2i] = pathfinder.find_group_path(
         anchor_cell, _mission_goal_cell(), count, cohesion_radius, FLEXIBLE_MIN_OPEN)
@@ -1177,6 +1205,10 @@ func _run_planner() -> void:
         print("Swarm planner: FLEXIBLE route found, %d steps, %d cells explored." % [
             flexible_route.size(), flexible_explored])
         _begin_route(flexible_route)
+        return
+
+    if formation_preference == "FLEXIBLE":
+        _fail(SwarmState.NO_PATH, "the requested FLEXIBLE formation has no route")
         return
 
     print("Swarm planner: no FLEXIBLE route (%d cells explored). Trying COMPACT." % flexible_explored)
@@ -1217,6 +1249,28 @@ func _run_planner() -> void:
         reconfig_steps = 0
         _set_state(SwarmState.RECONFIGURING)
         print("Swarm planner: reconfiguring into a compact formation.")
+
+func _run_compact_preference(count: int) -> void:
+    if not _navigation_space.cluster_fits(anchor_cell, count, _compact_plan_radius()):
+        _fail(SwarmState.NO_PATH, "the requested COMPACT formation does not fit around %s" % anchor_cell)
+        return
+    var compact_route: Array[Vector2i] = pathfinder.find_group_path(
+        anchor_cell, _mission_goal_cell(), count, _compact_plan_radius())
+    compact_explored = pathfinder.explored_count
+    if metrics != null:
+        metrics.record_planning("COMPACT", compact_explored, pathfinder.path_found, compact_route.size())
+    if not pathfinder.path_found:
+        _fail(SwarmState.NO_PATH, "the requested COMPACT formation has no route")
+        return
+    formation_mode = FormationMode.COMPACT
+    strategy_name = "COMPACT"
+    print("Swarm planner: requested COMPACT route found, %d steps, %d cells explored." % [
+        compact_route.size(), compact_explored])
+    _begin_route(compact_route)
+    if state == SwarmState.NAVIGATING and not _is_compact(mote_cells, anchor_cell):
+        reconfig_steps = 0
+        _set_state(SwarmState.RECONFIGURING)
+        print("Swarm planner: reconfiguring into the requested compact formation.")
 
 # True if any Mote stands on a hazard cell.
 func _any_mote_over_hazard() -> bool:

@@ -5,6 +5,7 @@
 [ext_resource type="Script" uid="uid://dqtj1xxs1hse8" path="res://world.gd" id="3_world"]
 [ext_resource type="Script" uid="uid://beb0flh8jfkf0" path="res://metrics_dashboard.gd" id="4_metrics_dashboard"]
 [ext_resource type="Script" uid="uid://ba7c5ucewo2bf" path="res://multi_swarm_coordinator.gd" id="5_multi_swarm"]
+[ext_resource type="Script" uid="uid://cvnlhrhcctbyr" path="res://mission_control.gd" id="6_mission_control"]
 
 [node name="Main" type="Node2D" unique_id=1661301741]
 
@@ -15,6 +16,9 @@ color = Color(0.0627451, 0.09411765, 0.15294118, 1)
 
 [node name="Grid" type="Node2D" parent="." unique_id=843101254]
 script = ExtResource("1_ig7tw")
+
+[node name="MissionControl" type="Node2D" parent="." unique_id=553443340]
+script = ExtResource("6_mission_control")
 
 [node name="Swarm" type="Node2D" parent="." unique_id=1700000002]
 script = ExtResource("2_swarm")
