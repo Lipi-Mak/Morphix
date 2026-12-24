@@ -78,4 +78,6 @@ Metrics must come from actual simulation events. In particular:
 
 Phase 14 is implemented: measured experiment metrics, completed-run records, failure/recovery outcome wording, and a compact `M` dashboard are present. The dashboard is read-only and must not affect swarm behavior.
 
-Phase 15 is planned: compare a new A* implementation fairly against the existing BFS reference using the same scenarios and swarm constraints. BFS must remain available and unchanged as the correctness baseline until the comparison is approved and implemented.
+Phase 15 is complete. `astar_pathfinder.gd` mirrors the BFS API, and `pathfinder_comparison.gd` runs both algorithms on identical inputs and validates both paths. A* uses deterministic tie-breaking and is only used for comparison; BFS remains unchanged and authoritative for normal navigation. Comparison records stay outside normal mission records, and planning time is environment-sensitive.
+
+Phase 16 is next. Future work should be proposed and approved before editing, with the same deterministic, student-sized, behavior-preserving workflow.

@@ -7,6 +7,7 @@ signal changed
 
 var current: Dictionary = {}
 var completed_runs: Array[Dictionary] = []
+var pathfinder_comparisons: Array[Dictionary] = []
 var next_run_id := 1
 
 func _blank_record() -> Dictionary:
@@ -200,3 +201,8 @@ func display_record() -> Dictionary:
 	if not completed_runs.is_empty():
 		return completed_runs.back()
 	return {}
+
+func record_pathfinder_comparison(comparison: Dictionary) -> void:
+	# Comparison results are deliberately kept outside current mission records, so
+	# experiments cannot overwrite normal mission metrics or dashboard values.
+	pathfinder_comparisons.append(comparison.duplicate(true))
