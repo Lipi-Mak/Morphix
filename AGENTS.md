@@ -1,0 +1,81 @@
+# Morphix project guidance
+
+Morphix is a Godot 4.7.2 / GDScript student robotics simulation. It should stay visual, approachable, technically meaningful, and small enough for a student to understand.
+
+## Project focus
+
+Morphix simulates modular robots called Motes. A swarm coordinates on a deterministic grid, navigates obstacles, reconfigures into flexible, compact, or bridge formations, uses simulated local sensors, replans around changes, and recovers from deterministic Mote failures.
+
+Preserve these qualities:
+
+- Interactive and visual
+- Cute, readable, and approachable
+- Based on measured simulation behavior
+- Clear enough for a student robotics project
+- No generic game systems or large framework abstractions
+
+## Architecture
+
+- `swarm.gd` owns group input, movement decisions, the state machine, formations, planning, replanning, failures, recovery, and mission metrics integration.
+- `mote.gd` only draws and glides an individual Mote. It does not read input or choose routes.
+- `world.gd` is the source of truth for grid layout, obstacles, hazards, scenarios, and dynamic obstacles.
+- `scenarios.gd` is deterministic scenario data.
+- `pathfinder.gd` contains the existing deterministic BFS reference planner.
+- `sensor_suite.gd` provides deterministic grid-based local perception and never moves the swarm.
+- `metrics.gd` stores measured experiment records; `metrics_dashboard.gd` displays them without making movement decisions.
+- Visual geometry follows logical blocked cells. Drawings must never define navigation behavior.
+
+## Behavior and visual rules
+
+Do not change the meaning of existing pathfinding, sensor, failure, recovery, bridge, or formation logic without explicit approval.
+
+Keep the established visual language:
+
+- Dark navy background
+- Cyan idle Motes
+- Yellow moving Motes
+- Violet routes
+- Green goal state
+- Amber bridge behavior
+- Red failure and no-path state
+- Pale sensor visualization
+- Cool muted obstacle colors
+
+Visual effects must represent real implemented behavior. Do not invent statistics, capabilities, or decorative indicators.
+
+## Determinism and metrics
+
+Behavior is deterministic: no randomness, noise, machine learning, or hidden estimates.
+
+Metrics must come from actual simulation events. In particular:
+
+- Mission time uses the simulation mission clock.
+- Path length counts committed anchor/navigation steps; bridge line shifts count as one step.
+- Cells explored come from actual BFS attempts, including failed strategy attempts.
+- Blocked movement attempts are logical rejected movement requests, not physical collisions.
+- Replans record their actual cause: dynamic change, sensor, failure, or layout.
+- Failure and recovery records include actual Mote, location, trigger, time, outcome, and remaining active count.
+
+## Workflow
+
+- Work in the local repository using Codex and local VS Code tooling.
+- Inspect files and `git status --short --branch` before editing.
+- Read this file before architecture-affecting work.
+- State the proposed files and architecture before making an architecture-affecting change, and wait for approval when required.
+- Keep temporary test scripts outside the repository.
+- Run `/Applications/Godot.app/Contents/MacOS/Godot --headless --path . --editor --quit` after changes.
+- Run `git diff --check` and the relevant focused and regression tests.
+- Do not claim behavior is complete until it is tested. Separate headless/tested behavior from visual behavior that still needs review.
+- Do not commit or push unless the user explicitly asks.
+
+## Scene and project hygiene
+
+- Do not commit a saved scenario selection, demo flag, sealed large map, or changed swarm size in `main.tscn` unless explicitly intended.
+- `project.godot` may receive an editor-generated blank-line change. Preserve and exclude unrelated formatting changes.
+- New GDScript files should include their generated `.uid` files when the project tracks them.
+
+## Current status
+
+Phase 14 is implemented: measured experiment metrics, completed-run records, failure/recovery outcome wording, and a compact `M` dashboard are present. The dashboard is read-only and must not affect swarm behavior.
+
+Phase 15 is planned: compare a new A* implementation fairly against the existing BFS reference using the same scenarios and swarm constraints. BFS must remain available and unchanged as the correctness baseline until the comparison is approved and implemented.

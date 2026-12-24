@@ -3,6 +3,7 @@
 [ext_resource type="Script" uid="uid://7g1dive7dvi8" path="res://grid.gd" id="1_ig7tw"]
 [ext_resource type="Script" uid="uid://rgsn63pb8x5k" path="res://swarm.gd" id="2_swarm"]
 [ext_resource type="Script" uid="uid://dqtj1xxs1hse8" path="res://world.gd" id="3_world"]
+[ext_resource type="Script" uid="uid://beb0flh8jfkf0" path="res://metrics_dashboard.gd" id="4_metrics_dashboard"]
 
 [node name="Main" type="Node2D" unique_id=1661301741]
 
@@ -20,3 +21,6 @@ script = ExtResource("2_swarm")
 [node name="World" type="Node2D" parent="." unique_id=1700000001]
 script = ExtResource("3_world")
 blocked_cells = Array[Vector2i]([Vector2i(10, 6), Vector2i(11, 6), Vector2i(12, 6), Vector2i(13, 6), Vector2i(14, 6)])
+
+[node name="MetricsDashboard" type="CanvasLayer" parent="."]
+script = ExtResource("4_metrics_dashboard")

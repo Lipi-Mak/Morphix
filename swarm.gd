@@ -36,6 +36,7 @@ extends Node2D
 const MOTE_SCENE := preload("res://mote.tscn")
 const Pathfinder := preload("res://pathfinder.gd")
 const SensorSuite := preload("res://sensor_suite.gd")
+const Metrics := preload("res://metrics.gd")
 const Dynamics := preload("res://dynamics.gd")
 
 # Faint line joining Motes that are close together, so the group reads as one.
@@ -345,6 +346,7 @@ var route_start := Vector2i.ZERO
 var navigate_requested := false
 
 var pathfinder
+var metrics
 var status_label: Label
 var count_label: Label
 
@@ -470,6 +472,7 @@ var _replan_focus: Dictionary = {}
 func _ready() -> void:
     pathfinder = Pathfinder.new(world)
     sensor_suite = SensorSuite.new(world, sensing_range, sensor_diagonals)
+    metrics = Metrics.new()
 
     # Small status text in the free strip below the grid, and the swarm count
     # at the right-hand end of the same strip.
@@ -526,7 +529,7 @@ func _place_labels() -> void:
 
 func _on_layout_changed() -> void:
     _place_labels()
-    reset_formation()
+    reset_formation("SCENARIO_CHANGED")
 
 # A cell is CELL_SIZE_DESIGN px on the default map. Sizes drawn here (link and route
 # widths) were designed for that and scale with the real cell size.
@@ -686,7 +689,7 @@ func _accepts_input() -> bool:
 # It also checks again that `swarm_size` Motes fit at the start: if they do not,
 # no Motes are created and the state is SPAWN_FAILED with the reason.
 # Works even if a move is in progress.
-func reset_formation() -> void:
+func reset_formation(reset_reason := "RESET") -> void:
     moving = false
     anchor_cell = world.start_cell
     pending_anchor = anchor_cell
@@ -702,7 +705,7 @@ func reset_formation() -> void:
     bridge_assignment.clear()
     finishing_bridge = false
     _clear_route()
-    _reset_mission()
+    _reset_mission(reset_reason)
     _reset_failures()
     world.reset_dynamics()
 
@@ -740,6 +743,9 @@ func _advance_move(delta: float) -> void:
 
     if mission_active and pending_anchor != anchor_cell:
         mission_steps += 1
+        if metrics != null:
+            var movement_kind := "NAVIGATION" if state == SwarmState.NAVIGATING else ("RECOVERY" if state == SwarmState.RECOVERING else "RECONFIGURATION")
+            metrics.record_movement(movement_kind, strategy_name)
     anchor_cell = pending_anchor
     mote_cells = pending_cells.duplicate()
     moving = false
@@ -770,7 +776,7 @@ func _choose_next_move() -> bool:
     if _layout_dirty:
         _layout_dirty = false
         if _plan_is_invalid():
-            _begin_replanning("signal")
+            _begin_replanning("dynamic")
             return false
     # The sensors see a route cell ahead that is not free ground (or a hazard, unless the
     # swarm is a bridge), even though nothing signalled a change: stop and plan again.
@@ -828,6 +834,11 @@ func _choose_next_move() -> bool:
                 _enter_manual()
             return _begin_step(desired, step_heading, arrangement)
 
+        if metrics != null and state == SwarmState.NAVIGATING:
+            metrics.record_blocked_attempt("AUTONOMOUS")
+        elif metrics != null and state == SwarmState.MANUAL:
+            metrics.record_blocked_attempt("MANUAL")
+
         # Could not advance (blocked, out of bounds, too cramped, or Motes too
         # spread out). Face that way, then close up around the current center.
         if step_heading != heading:
@@ -866,6 +877,8 @@ func _choose_next_move() -> bool:
             return _finish_bridge()
         else:
             _set_state(SwarmState.SUCCESS)
+            if metrics != null:
+                metrics.finish("SUCCESS", mission_time, motes.size())
             print("Swarm: GOAL REACHED, center at %s, Motes at %s." % [anchor_cell, mote_cells])
     elif state == SwarmState.MANUAL:
         _set_state(SwarmState.IDLE)
@@ -993,12 +1006,21 @@ func _count_text() -> String:
         text = title + "   " + text
     return text
 
+func _formation_name() -> String:
+    if formation_mode == FormationMode.COMPACT:
+        return "COMPACT"
+    if formation_mode == FormationMode.BRIDGE:
+        return "BRIDGE"
+    return "FLEXIBLE"
+
 # Enters NO_PATH or STALLED. Nothing moves: `settled` is set so the swarm does
 # not tidy its arrangement either, and the current safe arrangement is kept.
 func _fail(failure_state: SwarmState, reason: String) -> void:
     status_note = reason
     _set_state(failure_state)
     settled = true
+    if metrics != null:
+        metrics.finish(SwarmState.keys()[failure_state], mission_time, motes.size())
     print("Swarm: %s - %s." % ["NO PATH" if failure_state == SwarmState.NO_PATH else "STALLED", reason])
     queue_redraw()
 
@@ -1011,6 +1033,8 @@ func _start_planning() -> void:
     _clear_route()
     _reset_mission()
     mission_active = true
+    if metrics != null:
+        metrics.start_mission(world.scenario, world.scenario_definition.get("title", ""), motes.size(), sensing_range)
     planning_time_left = PLANNING_PAUSE
     _set_state(SwarmState.PLANNING)
     queue_redraw()
@@ -1044,6 +1068,8 @@ func _run_planner() -> void:
     var flexible_route: Array[Vector2i] = pathfinder.find_group_path(
         anchor_cell, world.goal_cell, count, cohesion_radius, FLEXIBLE_MIN_OPEN)
     flexible_explored = pathfinder.explored_count
+    if metrics != null:
+        metrics.record_planning("FLEXIBLE", flexible_explored, pathfinder.path_found, flexible_route.size())
     if pathfinder.path_found:
         formation_mode = FormationMode.FLEXIBLE
         strategy_name = "FLEXIBLE"
@@ -1066,6 +1092,8 @@ func _run_planner() -> void:
     var compact_route: Array[Vector2i] = pathfinder.find_group_path(
         anchor_cell, world.goal_cell, count, _compact_plan_radius())
     compact_explored = pathfinder.explored_count
+    if metrics != null:
+        metrics.record_planning("COMPACT", compact_explored, pathfinder.path_found, compact_route.size())
     if not pathfinder.path_found:
         var no_route := "no flexible route (%d explored) and no compact route (%d explored)" % [
             flexible_explored, compact_explored]
@@ -1104,9 +1132,14 @@ func _begin_route(chosen: Array[Vector2i]) -> void:
     route_start = anchor_cell
     regroup_steps = 0
     settled = false
+    if metrics != null:
+        metrics.record_strategy(strategy_name)
+        metrics.record_formation_change(_formation_name())
 
     if route.is_empty():
         _set_state(SwarmState.SUCCESS)
+        if metrics != null:
+            metrics.finish("SUCCESS", mission_time, motes.size())
         print("Swarm: GOAL REACHED, the center is already on the goal %s." % world.goal_cell)
     else:
         # Face the first step so the Motes trail behind the direction of travel.
@@ -1121,7 +1154,11 @@ func _clear_route() -> void:
 # ---------- Mission clock and dynamic obstacles ----------
 
 # Starts a clean mission record (also used by R).
-func _reset_mission() -> void:
+func _reset_mission(reset_reason := "RESET") -> void:
+    if metrics != null:
+        if mission_active:
+            metrics.cancel("CANCELLED", mission_time, motes.size())
+        metrics.reset_current()
     mission_active = false
     mission_time = 0.0
     mission_steps = 0
@@ -1426,6 +1463,8 @@ func _fail_mote(mote: Node2D, trigger: Dictionary, requested_time := 0.0) -> voi
 
     failure_count += 1
     failure_log.append(entry)
+    if metrics != null:
+        metrics.record_failure(entry)
     degraded = true
     failed_time_left = FAILED_PAUSE
     status_note = "Mote %d lost at %s, %d of %d active" % [mote.mote_id, cell, motes.size(), motes.size() + failed_motes.size()]
@@ -1447,6 +1486,10 @@ func _begin_recovery() -> void:
     _recovery_centered = false
     _recovery_from_strategy = failure_log.back()["strategy_before"]
     _recovery_anchor_before = anchor_cell
+    if metrics != null:
+        metrics.record_event("Recovery started")
+        if mission_active:
+            metrics.record_replan("failure", _recovery_from_strategy, "", mission_time)
     status_note = "%d of %d Motes active" % [motes.size(), motes.size() + failed_motes.size()]
     _set_state(SwarmState.RECOVERING)
     print("Swarm: RECOVERING - %d of %d Motes active." % [motes.size(), motes.size() + failed_motes.size()])
@@ -1596,6 +1639,8 @@ func _finish_recovery() -> bool:
         entry["explored"] = [0, 0, 0]
         recovery_count += 1
         recovery_log.append(entry)
+        if metrics != null:
+            metrics.record_recovery(entry)
         settled = true
         _set_state(SwarmState.IDLE)
         print("Swarm: recovery %d finished by hand with %d Motes, IDLE." % [recovery_count, motes.size()])
@@ -1616,8 +1661,12 @@ func _finish_recovery() -> bool:
     entry["to_strategy"] = strategy_name if found else ""
     entry["new_route_length"] = route.size() if found else 0
     entry["explored"] = [flexible_explored, compact_explored, bridge_explored]
+    if metrics != null:
+        metrics.finish_replan(entry["to_strategy"])
     recovery_count += 1
     recovery_log.append(entry)
+    if metrics != null:
+        metrics.record_recovery(entry)
     print("Swarm: recovery %d finished: %s -> %s with %d Motes, %s." % [recovery_count, _recovery_from_strategy, entry["to_strategy"] if found else "no strategy", motes.size(), entry["outcome"]])
     queue_redraw()
     return moving
@@ -1640,6 +1689,8 @@ func _recovery_fail(failure_state: SwarmState, reason: String) -> void:
         "reason": reason}
     recovery_count += 1
     recovery_log.append(entry)
+    if metrics != null:
+        metrics.record_recovery(entry)
     _fail(failure_state, reason)
 
 # ---------- Sensors ----------
@@ -1696,6 +1747,8 @@ func _refresh_sensor_reading() -> void:
         _set_sensor_status("SENSOR OFF")
         return
     sensor_reading = sensor_suite.scan(anchor_cell, _facing(), _route_ahead(), formation_mode == FormationMode.BRIDGE)
+    if metrics != null:
+        metrics.record_sensor_detection(sensor_reading)
     if sensor_view and _overlay != null:
         _overlay.queue_redraw()      # the rays follow the center
     var status: String = sensor_reading["status"]
@@ -1824,6 +1877,8 @@ func _begin_replanning(cause: String = "signal") -> void:
         _sensor_alert = _alert_status()
     route_invalidated = true
     _replan_from_strategy = strategy_name
+    if metrics != null:
+        metrics.record_replan(cause, strategy_name, "", mission_time)
     invalid_route = route.slice(route_index)
     for mote in motes:
         mote.finish_move()
@@ -1874,6 +1929,8 @@ func _run_replanner() -> void:
     entry["new_route_length"] = route.size() if found else 0
     entry["explored"] = [flexible_explored, compact_explored, bridge_explored]
     replacement_strategy = entry["to_strategy"]
+    if metrics != null:
+        metrics.finish_replan(entry["to_strategy"])
     replan_log.append(entry)
     print("Swarm: replan %d finished: %s -> %s, %s." % [replan_count, _replan_from_strategy, replacement_strategy if found else "no strategy", entry["outcome"]])
     queue_redraw()
@@ -1916,6 +1973,8 @@ func _reconfigure_step() -> bool:
         # The final formation around the goal has settled: the mission is done.
         finishing_bridge = false
         _set_state(SwarmState.SUCCESS)
+        if metrics != null:
+            metrics.finish("SUCCESS", mission_time, motes.size())
         print("Swarm: GOAL REACHED, final %s formation around %s, Motes at %s." % [formation_name.to_upper(), anchor_cell, mote_cells])
         return false
 
@@ -1969,9 +2028,12 @@ func _compact_radius_at(center: Vector2i) -> int:
 func _try_bridge(earlier_reasons: String) -> void:
     var count := motes.size()
     var direction := _bridge_direction()
+    var total_explored := 0
 
     var fronts := _bridge_start_fronts(direction, count)
     if fronts.is_empty():
+        if metrics != null:
+            metrics.record_planning("BRIDGE", 0, false, 0)
         _fail(SwarmState.NO_PATH, "%s, and there is no room for a bridge line near %s" % [earlier_reasons, anchor_cell])
         return
 
@@ -1979,21 +2041,30 @@ func _try_bridge(earlier_reasons: String) -> void:
     for front in fronts:
         var bridge_route: Array[Vector2i] = pathfinder.find_bridge_path(front, world.goal_cell, direction, count)
         bridge_explored = pathfinder.explored_count
+        total_explored += bridge_explored
         if pathfinder.path_found:
             # After crossing, the whole line must be back on solid ground so that it
             # can leave the straight line. If the ground beyond the hazard is too
             # short for the line, refuse now, before anything moves.
             var final_front := bridge_route[-1] if not bridge_route.is_empty() else front
             if not _line_all_ground(final_front, direction, count):
+                if metrics != null:
+                    metrics.record_planning("BRIDGE", total_explored, true, bridge_route.size())
                 _fail(SwarmState.NO_PATH, "%s, and a bridge line of %d Motes cannot end completely on solid ground beyond the hazard (not enough room)" % [earlier_reasons, count])
                 return
+            if metrics != null:
+                metrics.record_planning("BRIDGE", total_explored, true, bridge_route.size())
             _start_bridging(front, direction, bridge_route)
             return
 
     var needed := _min_motes_for_bridge(direction)
     if needed > 0:
+        if metrics != null:
+            metrics.record_planning("BRIDGE", total_explored, false, 0)
         _fail(SwarmState.NO_PATH, "%s, and a bridge needs at least %d Motes (have %d)" % [earlier_reasons, needed, count])
     else:
+        if metrics != null:
+            metrics.record_planning("BRIDGE", total_explored, false, 0)
         _fail(SwarmState.NO_PATH, "%s, and no bridge route exists" % earlier_reasons)
 
 # The line points along the dominant axis from the center toward the goal.
@@ -2094,6 +2165,9 @@ func _start_bridging(front: Vector2i, direction: Vector2i, bridge_route: Array[V
     var line_cells: Array[Vector2i] = world.bridge_line_cells(front, direction, motes.size())
     bridge_targets = line_cells
     bridge_assignment = _assign_to_line(mote_cells, line_cells, direction)
+    if metrics != null:
+        metrics.record_strategy("BRIDGE")
+        metrics.record_formation_change("BRIDGE")
     route = bridge_route
     route_index = 0
     route_start = front
