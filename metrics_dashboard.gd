@@ -37,8 +37,8 @@ func _build_ui() -> void:
 	panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var style := StyleBoxFlat.new()
 	style.bg_color = Color(0.035, 0.055, 0.105, 0.96)
-	style.border_color = Color(0.28, 0.38, 0.58, 0.9)
-	style.set_border_width_all(1)
+	style.border_color = Color(0.34, 0.52, 0.78, 0.95)
+	style.set_border_width_all(2)
 	style.set_corner_radius_all(14)
 	style.shadow_color = Color(0, 0, 0, 0.35)
 	style.shadow_size = 12
@@ -64,6 +64,8 @@ func _build_ui() -> void:
 	status_badge = Label.new()
 	status_badge.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	status_badge.add_theme_font_size_override("font_size", 14)
+	status_badge.add_theme_constant_override("outline_size", 3)
+	status_badge.add_theme_color_override("font_outline_color", Color("#08111F"))
 	column.add_child(status_badge)
 
 	var divider := HSeparator.new()

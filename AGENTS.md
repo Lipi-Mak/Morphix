@@ -86,4 +86,6 @@ Phase 16 is complete: the opt-in `multi_swarm` scenario coordinates exactly two 
 
 Phase 17 is complete: the structured `C` mission-control panel validates scenario, swarm mode, size, formation preference, sensing, and mission label before launch. Configuration is stored separately from measured performance metrics; `AUTO` preserves existing behavior, BFS remains authoritative, A* remains comparison-only, and multi-swarm retains its fixed two-swarm safety rules.
 
-Phase 18 is next: visual polish and presentation improvements. Future work should be proposed and approved before editing, with the same deterministic, student-sized, behavior-preserving workflow.
+Phase 18 is complete: Morphix has a polished matte robotics-lab presentation with clean identity-colored Motes, subtle depth, improved grid hierarchy, routes, goals, obstacles, mission control, and metrics panels. These are presentation-only changes; simulation semantics and deterministic results remain unchanged.
+
+Phase 19 is next: final validation, documentation, screenshots, demo video, and resume-ready metrics. Future work should be proposed and approved before editing, with the same deterministic, student-sized, behavior-preserving workflow.

@@ -42,6 +42,8 @@ const FLASH_COLOR := Color("#E8F4FF")
 const FLASH_SECONDS := 1.2
 # How strongly the footprint cells are tinted under a multi-cell shape.
 const TINT_ALPHA := 0.28
+const SHADOW_COLOR := Color(0.01, 0.02, 0.05, 0.52)
+const HIGHLIGHT_COLOR := Color(0.85, 0.94, 1.0, 0.18)
 
 # Which shape to draw. World sets it right after creating the obstacle.
 var shape: Shape = Shape.SQUARE
@@ -105,6 +107,8 @@ func _draw() -> void:
     var fill: Color = colors[0]
     var border: Color = colors[1]
 
+    _draw_shadow()
+
     if is_multi_cell():
         for cell in footprint:
             draw_rect(_cell_rect(cell), Color(fill, TINT_ALPHA), true)
@@ -112,7 +116,8 @@ func _draw() -> void:
             draw_colored_polygon(outline, fill)
             var closed := outline.duplicate()
             closed.append(outline[0])
-            draw_polyline(closed, border, maxf(1.5, cell_size / 24.0), true)
+            draw_polyline(closed, border, maxf(2.0, cell_size / 20.0), true)
+            draw_polyline(PackedVector2Array([outline[0], outline[1]]), HIGHLIGHT_COLOR, maxf(1.0, cell_size / 38.0), true)
         _draw_flash()
         return
 
@@ -130,12 +135,20 @@ func _draw() -> void:
     draw_colored_polygon(corners, fill)
     var outline := corners.duplicate()
     outline.append(corners[0])
-    draw_polyline(outline, border, 2.0 * scale, true)
+    draw_polyline(outline, border, 2.5 * scale, true)
+    draw_line(corners[0], corners[1], HIGHLIGHT_COLOR, 1.2 * scale, true)
     if _flash_left > 0.0:
         for grown in Geometry2D.offset_polygon(corners, 3.0, Geometry2D.JOIN_ROUND):
             var ring := grown.duplicate()
             ring.append(grown[0])
             draw_polyline(ring, Color(FLASH_COLOR, _flash_left / FLASH_SECONDS), 3.0, true)
+
+func _draw_shadow() -> void:
+    var inset := maxf(3.0, cell_size * 0.08)
+    for cell in footprint:
+        var shadow := _cell_rect(cell).grow(-inset)
+        shadow.position += Vector2(2.0, 3.0) * (cell_size / DESIGN_CELL_SIZE)
+        draw_rect(shadow, SHADOW_COLOR, true)
 
 # The change highlight of a multi-cell obstacle: its outline, grown a little.
 func _draw_flash() -> void:

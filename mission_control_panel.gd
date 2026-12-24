@@ -31,9 +31,9 @@ func _build_ui() -> void:
 	position = Vector2(24, 18)
 	size = Vector2(360, 518)
 	var style := StyleBoxFlat.new()
-	style.bg_color = Color(0.035, 0.055, 0.105, 0.97)
-	style.border_color = Color("#4D6B9C")
-	style.set_border_width_all(1)
+	style.bg_color = Color(0.025, 0.045, 0.09, 0.98)
+	style.border_color = Color("#5B86B8")
+	style.set_border_width_all(2)
 	style.set_corner_radius_all(14)
 	style.shadow_color = Color(0, 0, 0, 0.4)
 	style.shadow_size = 12
@@ -63,6 +63,7 @@ func _build_ui() -> void:
 		scenario_option.add_item(SCENARIO_LABELS.get(id, id), scenario_option.item_count)
 		scenario_option.set_item_metadata(scenario_option.item_count - 1, id)
 	scenario_option.item_selected.connect(_on_scenario_selected)
+	_style_control(scenario_option)
 	column.add_child(scenario_option)
 
 	_add_header(column, "SWARM")
@@ -71,6 +72,7 @@ func _build_ui() -> void:
 	mode_option.add_item("SINGLE SWARM")
 	mode_option.add_item("MULTI-SWARM")
 	mode_option.item_selected.connect(_on_mode_selected)
+	_style_control(mode_option)
 	mode_row.add_child(mode_option)
 	size_spin = SpinBox.new()
 	size_spin.min_value = 3
@@ -78,6 +80,7 @@ func _build_ui() -> void:
 	size_spin.step = 1
 	size_spin.value = 5
 	size_spin.tooltip_text = "Motes per swarm; multi-swarm uses 3."
+	_style_control(size_spin)
 	mode_row.add_child(size_spin)
 	column.add_child(mode_row)
 	size_helper = Label.new()
@@ -88,6 +91,7 @@ func _build_ui() -> void:
 	formation_option = OptionButton.new()
 	for formation in Config.FORMATIONS:
 		formation_option.add_item(formation)
+	_style_control(formation_option)
 	column.add_child(formation_option)
 
 	_add_header(column, "NAVIGATION / SENSING")
@@ -103,6 +107,7 @@ func _build_ui() -> void:
 	range_spin.min_value = 1
 	range_spin.max_value = 8
 	range_spin.value = 4
+	_style_control(range_spin)
 	range_row.add_child(range_spin)
 	column.add_child(range_row)
 	visualization_check = CheckButton.new()
@@ -112,6 +117,7 @@ func _build_ui() -> void:
 	_add_header(column, "MISSION LABEL / TARGET")
 	label_edit = LineEdit.new()
 	label_edit.placeholder_text = "Optional label, e.g. Warehouse test"
+	_style_control(label_edit)
 	column.add_child(label_edit)
 	goal_label = Label.new()
 	goal_label.add_theme_color_override("font_color", Color("#AFC4E5"))
@@ -124,6 +130,7 @@ func _build_ui() -> void:
 	var launch := Button.new()
 	launch.text = "VALIDATE / LAUNCH   [SPACE]"
 	launch.add_theme_color_override("font_color", Color("#BDF7FF"))
+	_style_control(launch)
 	launch.pressed.connect(_on_launch_pressed)
 	column.add_child(launch)
 	var close_hint := Label.new()
@@ -137,7 +144,26 @@ func _add_header(parent: VBoxContainer, text: String) -> void:
 	header.text = text
 	header.add_theme_font_size_override("font_size", 11)
 	header.add_theme_color_override("font_color", Color("#FFD166"))
+	header.add_theme_constant_override("outline_size", 3)
+	header.add_theme_color_override("font_outline_color", Color("#08111F"))
 	parent.add_child(header)
+
+func _style_control(control: Control) -> void:
+	var normal := StyleBoxFlat.new()
+	normal.bg_color = Color("#15243B")
+	normal.border_color = Color("#35547C")
+	normal.set_border_width_all(1)
+	normal.set_corner_radius_all(6)
+	normal.content_margin_left = 8
+	normal.content_margin_right = 8
+	var hover := normal.duplicate()
+	hover.bg_color = Color("#1B3150")
+	hover.border_color = Color("#59E1FF")
+	var pressed := normal.duplicate()
+	pressed.bg_color = Color("#263C60")
+	control.add_theme_stylebox_override("normal", normal)
+	control.add_theme_stylebox_override("hover", hover)
+	control.add_theme_stylebox_override("pressed", pressed)
 
 func set_goal(goal: Vector2i) -> void:
 	goal_label.text = "VALIDATED SCENARIO GOAL   (%d, %d)" % [goal.x, goal.y]

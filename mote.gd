@@ -21,6 +21,7 @@ enum MoteState {
 # a red ring and a red cross. The red is the same one the status line uses for failures.
 const FAILED_COLOR := Color("#475066")
 const FAILED_MARK_COLOR := Color(1.0, 0.45, 0.45)
+const GLOW_COLOR := Color(0.45, 0.88, 1.0)
 # A ring that grows and fades for this long when the Mote fails, to draw the eye.
 const FAIL_FLASH_SECONDS := 1.0
 
@@ -53,6 +54,7 @@ var world: Node2D
 # part of a cell and takes the same time to cross one.
 const DESIGN_CELL_SIZE := 48.0
 var _cell_scale := 1.0
+var _visual_time := 0.0
 
 # Called by the Swarm right after the Mote is created.
 func setup(p_world: Node2D) -> void:
@@ -72,7 +74,7 @@ func set_cell_scale(cell_size: float) -> void:
     queue_redraw()
 
 func _ready() -> void:
-    set_process(false)
+    set_process(true)
     queue_redraw()
 
 # The Mote is disabled for good (until R). It stops where it is and takes no more
@@ -89,9 +91,8 @@ func is_failed() -> bool:
     return current_state == MoteState.FAILED
 
 func _process(delta: float) -> void:
+    _visual_time += delta
     _fail_flash_left = maxf(0.0, _fail_flash_left - delta)
-    if _fail_flash_left == 0.0:
-        set_process(false)
     queue_redraw()
 
 # Jumps to a cell center and becomes IDLE. Cancels any glide in progress.
@@ -149,6 +150,10 @@ func _draw() -> void:
     if current_state == MoteState.MOVING:
         current_color = moving_color
 
+    var pulse := 0.5 + 0.5 * sin(_visual_time * 2.4 + float(mote_id) * 0.7)
+    var glow_alpha := 0.14 + pulse * 0.08
+    draw_circle(Vector2(0, radius * 0.2), radius * 0.95, Color("#071120", 0.26))
+    draw_circle(Vector2.ZERO, radius * (1.58 + pulse * 0.08), Color(GLOW_COLOR, glow_alpha * 0.35))
     draw_circle(Vector2.ZERO, radius, current_color)
 
     draw_arc(
@@ -161,16 +166,18 @@ func _draw() -> void:
         maxf(1.5, 2.0 * _cell_scale),
         true
     )
+    draw_circle(Vector2(-radius * 0.28, -radius * 0.3), radius * 0.1, Color(1, 1, 1, 0.32))
 
 # The failed look: dull body, dimmed accent ring, a red ring and a red cross, plus a
 # growing, fading ring for a moment right after the failure.
 func _draw_failed() -> void:
     draw_circle(Vector2.ZERO, radius, FAILED_COLOR)
     var line := maxf(1.5, 2.0 * _cell_scale)
-    draw_arc(Vector2.ZERO, radius + 2.0 * _cell_scale, 0.0, TAU, 32, FAILED_MARK_COLOR, line, true)
+    draw_circle(Vector2.ZERO, radius * 1.42, Color(FAILED_MARK_COLOR, 0.13))
+    draw_arc(Vector2.ZERO, radius + 2.0 * _cell_scale, 0.0, TAU, 40, FAILED_MARK_COLOR, line * 1.35, true)
     var arm := radius * 0.55
-    draw_line(Vector2(-arm, -arm), Vector2(arm, arm), FAILED_MARK_COLOR, line * 1.3, true)
-    draw_line(Vector2(-arm, arm), Vector2(arm, -arm), FAILED_MARK_COLOR, line * 1.3, true)
+    draw_line(Vector2(-arm, -arm), Vector2(arm, arm), FAILED_MARK_COLOR, line * 1.55, true)
+    draw_line(Vector2(-arm, arm), Vector2(arm, -arm), FAILED_MARK_COLOR, line * 1.55, true)
     if _fail_flash_left > 0.0:
         var progress := 1.0 - _fail_flash_left / FAIL_FLASH_SECONDS
         draw_arc(Vector2.ZERO, radius * (1.4 + 1.6 * progress), 0.0, TAU, 48, Color(FAILED_MARK_COLOR, 1.0 - progress), line, true)

@@ -300,6 +300,7 @@ var coordination_reservations: Array[Vector2i] = []
 var coordination_blocked_last := false
 var conflict_wait_count := 0
 var _navigation_space
+var _visual_time := 0.0
 
 var motes: Array[Node2D] = []
 
@@ -496,12 +497,18 @@ func _ready() -> void:
     # at the right-hand end of the same strip.
     status_label = Label.new()
     status_label.add_theme_font_size_override("font_size", 14)
+    status_label.add_theme_constant_override("outline_size", 4)
+    status_label.add_theme_color_override("font_outline_color", Color("#08111F"))
+    status_label.add_theme_stylebox_override("normal", _label_plate(Color("#10213A"), Color("#416283")))
     add_child(status_label)
 
     count_label = Label.new()
     count_label.size = Vector2(1136, 20)
     count_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
     count_label.add_theme_font_size_override("font_size", 14)
+    count_label.add_theme_constant_override("outline_size", 4)
+    count_label.add_theme_color_override("font_outline_color", Color("#08111F"))
+    count_label.add_theme_stylebox_override("normal", _label_plate(Color("#10213A"), Color("#294967")))
     add_child(count_label)
 
     _place_labels()
@@ -631,6 +638,18 @@ func _place_labels() -> void:
     status_label.position = Vector2(8, strip_top)
     count_label.position = Vector2(8, strip_top)
 
+func _label_plate(fill: Color, border: Color) -> StyleBoxFlat:
+    var plate := StyleBoxFlat.new()
+    plate.bg_color = Color(fill, 0.82)
+    plate.border_color = Color(border, 0.85)
+    plate.set_border_width_all(1)
+    plate.set_corner_radius_all(6)
+    plate.content_margin_left = 8
+    plate.content_margin_right = 8
+    plate.content_margin_top = 2
+    plate.content_margin_bottom = 2
+    return plate
+
 func _on_layout_changed() -> void:
     _place_labels()
     reset_formation("SCENARIO_CHANGED")
@@ -715,7 +734,8 @@ func _ensure_motes(count: int) -> void:
         mote.setup(world)
         mote.speed *= glide_speed_scale
         mote.idle_color = identity_color
-        mote.accent_color = ACCENT_COLORS[i % ACCENT_COLORS.size()] if swarm_id == "" else identity_color.lightened(0.35)
+        mote.moving_color = identity_color.lightened(0.22)
+        mote.accent_color = identity_color.lightened(0.35)
         mote.mote_id = i
         add_child(mote)
         motes.append(mote)
@@ -737,6 +757,7 @@ func _physics_process(delta: float) -> void:
     _physics_tick(delta, true)
 
 func _physics_tick(delta: float, read_input: bool) -> void:
+    _visual_time += delta
     if read_input and Input.is_action_just_pressed("reset"):
         reset_formation()
         return
@@ -785,9 +806,8 @@ func _physics_tick(delta: float, read_input: bool) -> void:
     else:
         _choose_next_move()
 
-    # Redraw the link lines while the Motes are gliding.
-    if moving:
-        queue_redraw()
+    # Redraw presentation-only links and route animation.
+    queue_redraw()
 
 # Arrow keys and Space are only accepted in these states.
 func _accepts_input() -> bool:
@@ -3035,6 +3055,7 @@ func _draw() -> void:
     var drawn_link_color := BRIDGE_COLOR if formation_mode == FormationMode.BRIDGE else link_color
     var link_width := (LINK_WIDTH + 2.0 if formation_mode == FormationMode.BRIDGE else LINK_WIDTH) * _cell_scale()
     for edge in _link_edges():
+        draw_line(motes[edge[0]].position, motes[edge[1]].position, Color(drawn_link_color, 0.18), link_width + 5.0 * _cell_scale(), true)
         draw_line(motes[edge[0]].position, motes[edge[1]].position, drawn_link_color, link_width, true)
 
     _draw_route()
@@ -3198,6 +3219,10 @@ func _draw_route() -> void:
 
     # Never thinner than 2.5 px, so the route stays readable on a bigger map.
     var route_width := maxf(2.5, 4.0 * _cell_scale())
-    draw_polyline(points, route_color, route_width, true)
+    draw_polyline(points, Color(route_color, 0.34), route_width + 5.0 * _cell_scale(), true)
+    draw_polyline(points, Color(route_color, 0.95), route_width + 1.0 * _cell_scale(), true)
     for point in points:
-        draw_circle(point, route_width, route_color)
+        draw_circle(point, route_width * 1.8, Color(route_color, 0.2))
+        draw_circle(point, route_width * 1.05, route_color)
+    var pulse_index := int(floor(_visual_time * 3.0)) % points.size()
+    draw_circle(points[pulse_index], route_width * 1.8, Color("#F4EFFF"))
