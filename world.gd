@@ -22,8 +22,8 @@ const Scenarios := preload("res://scenarios.gd")
 const Dynamics := preload("res://dynamics.gd")
 const Shape := ObstacleScript.Shape
 
-@export var columns := 24
-@export var rows := 13
+@export var columns := 56
+@export var rows := 30
 @export var cell_size := 48
 
 # Cells the robot may not enter, as (column, row). (0, 0) is the top-left cell.
@@ -66,13 +66,13 @@ const Shape := ObstacleScript.Shape
     set = _set_large_map_sealed
 
 # The "large" scenario's grid (the other named scenarios define their own in
-# scenarios.gd). 32 x 20 cells of 30 px is 960 x 600 px: it fits the 1152 x 648 window
+# scenarios.gd). 56 x 30 cells are fitted responsively into the playable viewport.
 # with room for the status line below the grid.
-@export var large_columns := 32
-@export var large_rows := 20
+@export var large_columns := 56
+@export var large_rows := 30
 @export var large_cell_size := 30
-@export var large_start_cell := Vector2i(2, 10)
-@export var large_goal_cell := Vector2i(29, 10)
+@export var large_start_cell := Vector2i(2, 15)
+@export var large_goal_cell := Vector2i(53, 15)
 
 # The old checkbox names in priority order, for a scene saved with several on (the
 # first one on stays on). Maps each to its scenario id.
@@ -118,8 +118,8 @@ signal layout_changed
 signal dynamic_changed(ids: Array)
 
 # Where the robot begins and where it should end up, as (column, row).
-@export var start_cell := Vector2i(5, 6)
-@export var goal_cell := Vector2i(20, 6)
+@export var start_cell := Vector2i(5, 15)
+@export var goal_cell := Vector2i(50, 15)
 
 # The blocked cells exactly as the scene defines them, before any scenario adds its own.
 var _base_blocked_cells: Array[Vector2i] = []
@@ -214,6 +214,20 @@ func _ready() -> void:
 # True if the cell lies inside the grid.
 func in_bounds(cell: Vector2i) -> bool:
     return cell.x >= 0 and cell.x < columns and cell.y >= 0 and cell.y < rows
+
+func set_viewport_dimensions(viewport_columns: int, viewport_rows: int) -> void:
+    # Presentation owns the visible cell count. This only expands/shrinks the
+    # logical free-space envelope; existing scenario obstacle cells and goals are
+    # deliberately left untouched, so every newly visible cell is real free world.
+    var next_columns := maxi(viewport_columns, _base_columns)
+    var next_rows := maxi(viewport_rows, _base_rows)
+    if columns == next_columns and rows == next_rows:
+        return
+    columns = next_columns
+    rows = next_rows
+    if scenario_definition != null:
+        scenario_definition["columns"] = columns
+        scenario_definition["rows"] = rows
 
 # True if the cell is listed as an obstacle.
 # Out-of-bounds cells are not "blocked" here; use in_bounds() for those.

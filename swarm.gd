@@ -362,6 +362,10 @@ var route_start := Vector2i.ZERO
 # Space was pressed; planning starts at the next cell boundary so the group
 # never plans from a half-way position.
 var navigate_requested := false
+var _manual_direction_request := Vector2i.ZERO
+var _manual_mote_id := -1
+var _individual_manual_move := false
+var selected_mote_id := -1
 
 var pathfinder
 var metrics
@@ -500,6 +504,7 @@ func _ready() -> void:
     status_label.add_theme_constant_override("outline_size", 4)
     status_label.add_theme_color_override("font_outline_color", Color("#08111F"))
     status_label.add_theme_stylebox_override("normal", _label_plate(Color("#10213A"), Color("#416283")))
+    status_label.visible = false
     add_child(status_label)
 
     count_label = Label.new()
@@ -509,6 +514,7 @@ func _ready() -> void:
     count_label.add_theme_constant_override("outline_size", 4)
     count_label.add_theme_color_override("font_outline_color", Color("#08111F"))
     count_label.add_theme_stylebox_override("normal", _label_plate(Color("#10213A"), Color("#294967")))
+    count_label.visible = false
     add_child(count_label)
 
     _place_labels()
@@ -578,6 +584,8 @@ func _mission_start_cell() -> Vector2i:
     return configured_start_cell if configured_start_cell != Vector2i(-1, -1) else world.start_cell
 
 func _mission_goal_cell() -> Vector2i:
+    if coordinator_controlled:
+        return configured_goal_cell
     return configured_goal_cell if configured_goal_cell != Vector2i(-1, -1) else world.goal_cell
 
 func set_coordination_reservations(cells: Array[Vector2i]) -> void:
@@ -623,8 +631,31 @@ func block_navigation_input() -> void:
     navigate_requested = false
 
 func request_navigation() -> void:
+    if coordinator_controlled and (configured_goal_cell == Vector2i(-1, -1) or not world.in_bounds(configured_goal_cell) or world.is_blocked(configured_goal_cell) or world.is_hazard(configured_goal_cell)):
+        return
     if _accepts_input():
         navigate_requested = true
+
+func request_manual_direction(direction: Vector2i) -> void:
+    if direction.x == 0 and direction.y == 0:
+        return
+    request_manual_direction_for_mote(direction, -1)
+
+func request_manual_direction_for_mote(direction: Vector2i, mote_id: int) -> void:
+    if direction.x == 0 and direction.y == 0 or not _accepts_input():
+        return
+    _manual_direction_request = direction
+    _manual_mote_id = mote_id
+
+func set_selected_mote(mote_id: int) -> void:
+    selected_mote_id = mote_id
+    for mote in motes:
+        mote.set_selected(mote.mote_id == mote_id)
+    for mote in failed_motes:
+        mote.set_selected(mote.mote_id == mote_id)
+
+func clear_selected_mote() -> void:
+    set_selected_mote(-1)
 
 func request_conflict_replan() -> void:
     if state == SwarmState.NAVIGATING or state == SwarmState.RECONFIGURING:
@@ -727,6 +758,9 @@ func _ensure_motes(count: int) -> void:
         # Same Motes, but the cells may have changed size (demo_large_map).
         for mote in motes:
             mote.set_cell_scale(world.cell_size)
+            mote.idle_color = identity_color
+            mote.moving_color = identity_color.lightened(0.22)
+            mote.accent_color = identity_color.lightened(0.35)
         return
     _remove_all_motes()
     for i in count:
@@ -775,7 +809,7 @@ func _physics_tick(delta: float, read_input: bool) -> void:
 
     # Space only counts in states that accept input (not while planning,
     # reconfiguring or navigating).
-    var mission_control := get_parent().get_node_or_null("MissionControl")
+    var mission_control := get_parent().get_parent().get_node_or_null("MissionControl")
     var navigation_blocked: bool = mission_control != null and mission_control.navigation_suppressed()
     if read_input and Input.is_action_just_pressed("navigate") and _accepts_input() and not navigation_blocked:
         navigate_requested = true
@@ -880,7 +914,8 @@ func _advance_move(delta: float) -> void:
     anchor_cell = pending_anchor
     mote_cells = pending_cells.duplicate()
     moving = false
-    settled = false
+    settled = _individual_manual_move
+    _individual_manual_move = false
 
     # Decide the next step right now. If a key is held or the route continues,
     # Motes that keep moving glide on with no pause or color flicker; otherwise
@@ -930,7 +965,12 @@ func _choose_next_move() -> bool:
         return _recovery_step()
     if state == SwarmState.RECONFIGURING:
         return _reconfigure_step()
-
+    if _manual_mote_id >= 0:
+        var individual_direction := _manual_direction_request
+        _manual_direction_request = Vector2i.ZERO
+        var individual_id := _manual_mote_id
+        _manual_mote_id = -1
+        return _attempt_individual_manual_move(individual_id, individual_direction)
     # 1. Where would the group like its center to go next?
     var wants_advance := false
     var desired := anchor_cell
@@ -942,7 +982,10 @@ func _choose_next_move() -> bool:
             step_heading = desired - anchor_cell
             wants_advance = true
     elif _accepts_input():
-        var direction := _read_direction()
+        var direction := _manual_direction_request
+        _manual_direction_request = Vector2i.ZERO
+        if direction == Vector2i.ZERO and not coordinator_controlled:
+            direction = _read_direction()
         if direction != Vector2i.ZERO:
             desired = anchor_cell + direction
             step_heading = direction
@@ -1022,6 +1065,37 @@ func _choose_next_move() -> bool:
     elif state == SwarmState.MANUAL:
         _set_state(SwarmState.IDLE)
     return false
+
+func _manual_input_enabled() -> bool:
+    # Manual formation control is available before launch. Launch remains a
+    # separate action that validates destinations and starts automatic routing.
+    return true
+
+func _attempt_individual_manual_move(mote_id: int, direction: Vector2i) -> bool:
+    var index := -1
+    for i in motes.size():
+        if motes[i].mote_id == mote_id:
+            index = i
+            break
+    if index < 0 or direction == Vector2i.ZERO:
+        return false
+    var target := mote_cells[index] + direction
+    if not _navigation_space.in_bounds(target) or not _navigation_space.is_free(target):
+        coordination_blocked_last = _navigation_space.in_bounds(target) and not world.is_blocked(target) and not world.is_hazard(target)
+        if metrics != null:
+            metrics.record_blocked_attempt("MANUAL")
+        return false
+    if mote_cells.has(target):
+        coordination_blocked_last = false
+        if metrics != null:
+            metrics.record_blocked_attempt("MANUAL")
+        return false
+    var new_cells: Array[Vector2i] = mote_cells.duplicate()
+    new_cells[index] = target
+    coordination_blocked_last = false
+    _enter_manual()
+    _individual_manual_move = true
+    return _begin_step(anchor_cell, direction, new_cells)
 
 # A manual step is starting: an old route or result no longer applies.
 func _enter_manual() -> void:

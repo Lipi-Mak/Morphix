@@ -38,6 +38,7 @@ var _fail_flash_left := 0.0
 # told apart. The Swarm sets it. The fill still shows the state: cyan when
 # still, yellow while moving.
 var accent_color := Color("#BDF7FF")
+var selected := false
 
 # Pixel position this Mote is gliding toward while MOVING.
 var target_position := Vector2.ZERO
@@ -89,6 +90,12 @@ func fail() -> void:
 
 func is_failed() -> bool:
     return current_state == MoteState.FAILED
+
+func set_selected(value: bool) -> void:
+    if selected == value:
+        return
+    selected = value
+    queue_redraw()
 
 func _process(delta: float) -> void:
     _visual_time += delta
@@ -155,7 +162,6 @@ func _draw() -> void:
     draw_circle(Vector2(0, radius * 0.2), radius * 0.95, Color("#071120", 0.26))
     draw_circle(Vector2.ZERO, radius * (1.58 + pulse * 0.08), Color(GLOW_COLOR, glow_alpha * 0.35))
     draw_circle(Vector2.ZERO, radius, current_color)
-
     draw_arc(
         Vector2.ZERO,
         radius + 2.0 * _cell_scale,
@@ -166,7 +172,9 @@ func _draw() -> void:
         maxf(1.5, 2.0 * _cell_scale),
         true
     )
-    draw_circle(Vector2(-radius * 0.28, -radius * 0.3), radius * 0.1, Color(1, 1, 1, 0.32))
+    draw_circle(Vector2(-radius * 0.28, -radius * 0.3), radius * 0.12, Color(1.0, 0.98, 0.9, 0.4))
+    if selected:
+        draw_arc(Vector2.ZERO, radius + 5.0 * _cell_scale, 0.0, TAU, 32, Color("#FFF1B8"), maxf(2.0, 2.5 * _cell_scale), true)
 
 # The failed look: dull body, dimmed accent ring, a red ring and a red cross, plus a
 # growing, fading ring for a moment right after the failure.
@@ -178,6 +186,8 @@ func _draw_failed() -> void:
     var arm := radius * 0.55
     draw_line(Vector2(-arm, -arm), Vector2(arm, arm), FAILED_MARK_COLOR, line * 1.55, true)
     draw_line(Vector2(-arm, arm), Vector2(arm, -arm), FAILED_MARK_COLOR, line * 1.55, true)
+    if selected:
+        draw_arc(Vector2.ZERO, radius + 5.0 * _cell_scale, 0.0, TAU, 32, Color("#FFF1B8"), maxf(2.0, 2.5 * _cell_scale), true)
     if _fail_flash_left > 0.0:
         var progress := 1.0 - _fail_flash_left / FAIL_FLASH_SECONDS
         draw_arc(Vector2.ZERO, radius * (1.4 + 1.6 * progress), 0.0, TAU, 48, Color(FAILED_MARK_COLOR, 1.0 - progress), line, true)

@@ -45,6 +45,19 @@ const TINT_ALPHA := 0.28
 const SHADOW_COLOR := Color(0.01, 0.02, 0.05, 0.52)
 const HIGHLIGHT_COLOR := Color(0.85, 0.94, 1.0, 0.18)
 
+# Role palettes are presentation-only. The role comes from the validated scenario;
+# it never changes the shape, footprint, or blocked-cell set.
+const ROLE_COLORS := {
+    "crate": [Color("#4B5368"), Color("#A5B3C9")],
+    "pallet": [Color("#5A5149"), Color("#B59B7A")],
+    "pillar": [Color("#465A70"), Color("#9EB9D0")],
+    "gate": [Color("#514B68"), Color("#A99BCE")],
+    "shelf": [Color("#4B5665"), Color("#9BAFC2")],
+    "rubble": [Color("#4E5A58"), Color("#9EB4A8")],
+    "debris": [Color("#55534F"), Color("#B2A997")],
+    "barrier": [Color("#4C5368"), Color("#B0B8D0")]
+}
+
 # Which shape to draw. World sets it right after creating the obstacle.
 var shape: Shape = Shape.SQUARE
 
@@ -103,7 +116,7 @@ func _draw() -> void:
     if ghost:
         _draw_flash()
         return
-    var colors: Array = COLORS[shape]
+    var colors: Array = _visual_colors()
     var fill: Color = colors[0]
     var border: Color = colors[1]
 
@@ -118,6 +131,7 @@ func _draw() -> void:
             closed.append(outline[0])
             draw_polyline(closed, border, maxf(2.0, cell_size / 20.0), true)
             draw_polyline(PackedVector2Array([outline[0], outline[1]]), HIGHLIGHT_COLOR, maxf(1.0, cell_size / 38.0), true)
+        _draw_role_detail()
         _draw_flash()
         return
 
@@ -127,6 +141,9 @@ func _draw() -> void:
         var radius := cell_size / 2.0 - MARGIN_RATIO * cell_size
         draw_circle(center, radius, fill)
         draw_arc(center, radius, 0.0, TAU, 48, border, 2.0 * scale, true)
+        if role == "pillar" or role == "machine":
+            draw_circle(center, radius * 0.18, Color(border, 0.28))
+            draw_arc(center, radius * 0.58, -PI * 0.7, PI * 0.35, 18, Color(border, 0.34), maxf(1.0, scale), true)
         if _flash_left > 0.0:
             draw_arc(center, radius + 3.0, 0.0, TAU, 48, Color(FLASH_COLOR, _flash_left / FLASH_SECONDS), 3.0, true)
         return
@@ -137,6 +154,8 @@ func _draw() -> void:
     outline.append(corners[0])
     draw_polyline(outline, border, 2.5 * scale, true)
     draw_line(corners[0], corners[1], HIGHLIGHT_COLOR, 1.2 * scale, true)
+    if shape == Shape.SQUARE or shape == Shape.RECTANGLE:
+        _draw_single_role_detail()
     if _flash_left > 0.0:
         for grown in Geometry2D.offset_polygon(corners, 3.0, Geometry2D.JOIN_ROUND):
             var ring := grown.duplicate()
@@ -149,6 +168,55 @@ func _draw_shadow() -> void:
         var shadow := _cell_rect(cell).grow(-inset)
         shadow.position += Vector2(2.0, 3.0) * (cell_size / DESIGN_CELL_SIZE)
         draw_rect(shadow, SHADOW_COLOR, true)
+
+func _visual_colors() -> Array:
+    if ROLE_COLORS.has(role):
+        return ROLE_COLORS[role]
+    return COLORS[shape]
+
+func _draw_single_role_detail() -> void:
+    var u := cell_size / DESIGN_CELL_SIZE
+    var rect := Rect2(Vector2(8.0, 8.0) * u, Vector2(32.0, 32.0) * u)
+    var detail := Color(0.92, 0.97, 1.0, 0.22)
+    var line := maxf(1.0, 1.2 * u)
+    match role:
+        "crate":
+            draw_line(rect.position + Vector2(rect.size.x * 0.5, 0), rect.position + Vector2(rect.size.x * 0.5, rect.size.y), detail, line, true)
+            draw_line(rect.position + Vector2(0, rect.size.y * 0.5), rect.position + Vector2(rect.size.x, rect.size.y * 0.5), detail, line, true)
+        "pallet", "shelf", "platform":
+            for i in 3:
+                var y := rect.position.y + rect.size.y * (0.25 + 0.25 * i)
+                draw_line(Vector2(rect.position.x, y), Vector2(rect.end.x, y), detail, line, true)
+        "barrier", "gate", "beam":
+            draw_line(rect.position + Vector2(0, rect.size.y * 0.5), rect.position + Vector2(rect.size.x, rect.size.y * 0.5), detail, line * 1.3, true)
+        "rubble", "debris", "wreckage", "chunk":
+            draw_line(rect.position + Vector2(5, 8) * u, rect.position + Vector2(27, 27) * u, detail, line, true)
+        _:
+            return
+
+func _draw_role_detail() -> void:
+    var known_roles := ["crate", "pallet", "pillar", "machine", "barrier", "gate", "beam", "shelf", "platform", "rubble", "debris", "wreckage", "chunk"]
+    if not known_roles.has(role):
+        return
+    var inset := maxf(5.0, cell_size * 0.16)
+    var detail := Color(0.92, 0.97, 1.0, 0.16)
+    var line := maxf(1.0, cell_size / 34.0)
+    for cell in footprint:
+        var rect := _cell_rect(cell).grow(-inset)
+        match role:
+            "crate":
+                draw_line(Vector2(rect.get_center().x, rect.position.y), Vector2(rect.get_center().x, rect.end.y), detail, line, true)
+                draw_line(Vector2(rect.position.x, rect.get_center().y), Vector2(rect.end.x, rect.get_center().y), detail, line, true)
+            "pallet", "shelf", "platform":
+                for i in 3:
+                    var y := rect.position.y + rect.size.y * (0.25 + 0.25 * i)
+                    draw_line(Vector2(rect.position.x, y), Vector2(rect.end.x, y), detail, line, true)
+            "barrier", "gate", "beam":
+                draw_line(Vector2(rect.position.x, rect.get_center().y), Vector2(rect.end.x, rect.get_center().y), detail, line * 1.25, true)
+            "pillar", "machine":
+                draw_arc(rect.get_center(), rect.size.x * 0.22, 0.0, TAU, 16, detail, line, true)
+            "rubble", "debris", "wreckage", "chunk":
+                draw_line(rect.position + rect.size * 0.2, rect.position + rect.size * 0.8, detail, line, true)
 
 # The change highlight of a multi-cell obstacle: its outline, grown a little.
 func _draw_flash() -> void:

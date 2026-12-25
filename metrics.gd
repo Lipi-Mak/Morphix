@@ -235,6 +235,13 @@ func start_overall_mission(scenario: String, swarm_count: int) -> void:
 		"result": "RUNNING"
 	}
 
+func set_overall_result(result: String, successful_swarms: int, failed_swarms: int) -> void:
+	if overall_current.is_empty():
+		return
+	overall_current["successful_swarms"] = successful_swarms
+	overall_current["failed_swarms"] = failed_swarms
+	overall_current["result"] = result
+
 func record_overall_conflict_wait() -> void:
 	if overall_current.is_empty():
 		return

@@ -95,9 +95,9 @@ static func role_allows(role: String, shape: int) -> bool:
     return ROLE_SHAPES[role].has(shape)
 
 # The scenario `id` as a fresh dictionary. `scene_columns` and `scene_rows` are the
-# size of the scene's own grid (the default map is 24 x 13), for the scenarios that
+# size of the scene's own grid (the default map is 56 x 30), for the scenarios that
 # are built on it. Missing keys get their defaults, so every scenario has every key.
-static func definition(id: String, scene_columns: int = 24, scene_rows: int = 13, sealed: bool = false) -> Dictionary:
+static func definition(id: String, scene_columns: int = 56, scene_rows: int = 30, sealed: bool = false) -> Dictionary:
     var def := {
         "id": id,
         "title": "",
@@ -107,7 +107,7 @@ static func definition(id: String, scene_columns: int = 24, scene_rows: int = 13
         # "own": this scenario's columns, rows, cell_size, start and goal.
         "grid": "scene",
         "columns": scene_columns, "rows": scene_rows, "cell_size": 48,
-        "start": Vector2i(5, 6), "goal": Vector2i(20, 6),
+        "start": Vector2i(5, 15), "goal": Vector2i(50, 15),
         "scene_obstacles": true,
         "obstacles": [],
         "hazards": [],
@@ -169,13 +169,13 @@ static func definition(id: String, scene_columns: int = 24, scene_rows: int = 13
         "large":
             def["title"] = "LARGE MAP TEST"
             def["kind"] = "test"
-            def["description"] = "A 32 x 20 map with nineteen multi-cell obstacles of every footprint type and a snaking route."
+            def["description"] = "A 56 x 30 map with nineteen multi-cell obstacles of every footprint type and a snaking route."
             def["grid"] = "own"
-            def["columns"] = 32
-            def["rows"] = 20
+            def["columns"] = 56
+            def["rows"] = 30
             def["cell_size"] = 30
             def["start"] = Vector2i(2, 10)
-            def["goal"] = Vector2i(29, 10)
+            def["goal"] = Vector2i(53, 15)
             def["scene_obstacles"] = false
             def["obstacles"] = _large_test_obstacles()
             def["expected"] = {"outcome": "SUCCESS", "strategy": "FLEXIBLE", "replans": 0}
@@ -204,11 +204,11 @@ static func definition(id: String, scene_columns: int = 24, scene_rows: int = 13
             def["title"] = "WAREHOUSE"
             def["description"] = "Shelf banks form aisles that force a snaking route past crates, a machine, pillars and structural barriers."
             def["grid"] = "own"
-            def["columns"] = 32
-            def["rows"] = 20
+            def["columns"] = 56
+            def["rows"] = 30
             def["cell_size"] = 30
             def["start"] = Vector2i(2, 10)
-            def["goal"] = Vector2i(29, 10)
+            def["goal"] = Vector2i(53, 15)
             def["scene_obstacles"] = false
             def["obstacles"] = [
                 # receiving dock: crates and a structural barrier
@@ -238,11 +238,11 @@ static func definition(id: String, scene_columns: int = 24, scene_rows: int = 13
             def["title"] = "DEBRIS FIELD"
             def["description"] = "A collapsed hall: rubble heaps, wreckage, fallen beams and loose debris scattered across open ground."
             def["grid"] = "own"
-            def["columns"] = 32
-            def["rows"] = 20
+            def["columns"] = 56
+            def["rows"] = 30
             def["cell_size"] = 30
             def["start"] = Vector2i(2, 10)
-            def["goal"] = Vector2i(29, 10)
+            def["goal"] = Vector2i(53, 15)
             def["scene_obstacles"] = false
             def["obstacles"] = [
                 # collapsed wall corners
@@ -269,11 +269,11 @@ static func definition(id: String, scene_columns: int = 24, scene_rows: int = 13
             def["title"] = "DYNAMIC BLOCKAGE"
             def["description"] = "A shelf wall with a wide aisle and a 1-cell service gap. A pallet slides into the aisle when the swarm reaches the marked region, so the swarm must replan through the gap. Key T closes the gap with a gate."
             def["grid"] = "own"
-            def["columns"] = 32
-            def["rows"] = 20
+            def["columns"] = 56
+            def["rows"] = 30
             def["cell_size"] = 30
             def["start"] = Vector2i(2, 10)
-            def["goal"] = Vector2i(29, 10)
+            def["goal"] = Vector2i(53, 15)
             def["scene_obstacles"] = false
             def["obstacles"] = [
                 # the shelf wall: aisle on rows 8 to 11, service gap on row 16
